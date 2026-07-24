@@ -47,6 +47,7 @@ import {
 import {
   DEFAULT_MEDIA_FILTERS,
   addRecentSearch,
+  advanceInfiniteOffset,
   appendUniqueMediaItems,
   buildFreshQuickFindPreset,
   buildQuickFindPreset,
@@ -1742,7 +1743,7 @@ function App() {
     else if (active === 'quickFind') tasks.push(loadSavedSearches(), loadMedia({ limit: MEDIA_PAGE_SIZE, offset: 0 }));
     else if (active === 'library') tasks.push(loadMedia({ ...mediaFilters, limit: MEDIA_PAGE_SIZE, offset: 0 }), loadSimilarity());
     else if (active === 'tagGraph') tasks.push(loadTagGraph());
-    else if (active === 'randomFlow') tasks.push(loadRandomMedia({ limit: MEDIA_PAGE_SIZE, offset: 0, seed: 0 }));
+    else if (active === 'randomFlow' && !(randomResults.items || []).length) tasks.push(loadRandomMedia({ limit: MEDIA_PAGE_SIZE, offset: 0, seed: 0 }));
     else if (active === 'models') tasks.push(loadModels());
     else if (active === 'diagnostics') tasks.push(loadDiagnostics(), loadModels());
     else if (active === 'authors') tasks.push(loadAuthors());
@@ -2005,6 +2006,7 @@ function App() {
   }
 
   async function loadRandomMedia(params = {}) {
+    if (!params.append) requestControllersRef.current.get('random-media-append')?.abort();
     const search = compactSearchParams({
       q: params.q || '',
       media_type: params.media_type || 'all',
@@ -3304,42 +3306,74 @@ function RandomFlowPanel({ mediaResults, loadRandomMedia, onDeleted, onPatched, 
   const [loadingSearch, setLoadingSearch] = useState(false);
   const [panelError, setPanelError] = useState('');
   const [seed, setSeed] = useState(0);
-  const [pageOffset, setPageOffset] = useState(0);
-  const pageTopRef = useRef(null);
+  const [exhausted, setExhausted] = useState(false);
+  const sentinelRef = useRef(null);
+  const loadingMoreRef = useRef(false);
   const activeFilters = [filters.media_type !== 'all' ? filters.media_type : '', filters.q, filters.tag, filters.author].filter(Boolean);
   const items = mediaResults.items || [];
+  const total = Number(mediaResults.total || 0);
+  const nextOffsetRef = useRef(Math.max(MEDIA_PAGE_SIZE, items.length));
+  const hasMore = !exhausted && items.length < total;
+
   async function run(event) {
     event?.preventDefault();
     const nextSeed = Math.floor(Math.random() * 2147483646) + 1;
     setSeed(nextSeed);
     appliedFiltersRef.current = filters;
-    setPageOffset(0);
+    setExhausted(false);
     setPanelError('');
     setLoadingSearch(true);
     try {
-      await loadRandomMedia({ ...filters, seed: nextSeed, limit: MEDIA_PAGE_SIZE, offset: 0 });
-    } catch (exc) {
-      setPanelError(exc.message);
-    } finally {
-      setLoadingSearch(false);
-    }
-  }
-  async function loadPage(nextOffset) {
-    setPanelError('');
-    setLoadingSearch(true);
-    try {
-      const data = await loadRandomMedia({ ...appliedFiltersRef.current, limit: MEDIA_PAGE_SIZE, offset: nextOffset, seed });
+      const data = await loadRandomMedia({ ...filters, seed: nextSeed, limit: MEDIA_PAGE_SIZE, offset: 0 });
       if (!data) return;
-      setPageOffset(nextOffset);
-      requestAnimationFrame(() => pageTopRef.current?.scrollIntoView({ block: 'start', behavior: 'smooth' }));
+      const received = (data.items || []).length;
+      nextOffsetRef.current = advanceInfiniteOffset(0, received);
+      setExhausted(received === 0 || nextOffsetRef.current >= Number(data.total || 0));
     } catch (exc) {
       setPanelError(exc.message);
     } finally {
       setLoadingSearch(false);
     }
   }
+
+  async function loadMore() {
+    if (loadingMoreRef.current || loadingSearch || !hasMore) return;
+    loadingMoreRef.current = true;
+    setPanelError('');
+    setLoadingSearch(true);
+    const offset = nextOffsetRef.current;
+    try {
+      const data = await loadRandomMedia({
+        ...appliedFiltersRef.current,
+        limit: MEDIA_PAGE_SIZE,
+        offset,
+        seed,
+        append: true,
+      });
+      if (!data) return;
+      const received = (data.items || []).length;
+      nextOffsetRef.current = advanceInfiniteOffset(offset, received);
+      setExhausted(received === 0 || nextOffsetRef.current >= Number(data.total || 0));
+    } catch (exc) {
+      setPanelError(exc.message);
+    } finally {
+      loadingMoreRef.current = false;
+      setLoadingSearch(false);
+    }
+  }
+
+  useEffect(() => {
+    const sentinel = sentinelRef.current;
+    if (!sentinel || !hasMore || loadingSearch) return undefined;
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) loadMore();
+    }, { rootMargin: '1000px 0px' });
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [hasMore, items.length, loadingSearch, seed]);
+
   return (
-    <section className="panel" ref={pageTopRef}>
+    <section className="panel randomFlowPanel">
       <div className="panelHead"><h2>{t.randomFlow}</h2><div className="panelActions"><MediaZoomControl value={mediaZoom} setValue={setMediaZoom} t={t} /><button className="panelButton" onClick={run}><Shuffle size={16} />{t.randomize}</button></div><span>{mediaResults.total || 0}</span></div>
       <form className="mediaSearchBar randomBar" onSubmit={run}>
         <select value={filters.media_type} onChange={event => setFilters({ ...filters, media_type: event.target.value })}>
@@ -3355,7 +3389,17 @@ function RandomFlowPanel({ mediaResults, loadRandomMedia, onDeleted, onPatched, 
       {activeFilters.length > 0 && <div className="hintBox smallHint"><span>{t.searchResults}: {activeFilters.join(' / ')}</span></div>}
       {panelError && <div className="alert compact" role="alert">{panelError}</div>}
       <MediaGrid items={items} onDeleted={onDeleted} onPatched={onPatched} mediaZoom={mediaZoom} t={t} />
-      <PaginationControls offset={Number(mediaResults.offset ?? pageOffset)} total={mediaResults.total || 0} pageSize={MEDIA_PAGE_SIZE} busy={loadingSearch} onPage={loadPage} t={t} />
+      {hasMore ? (
+        <button ref={sentinelRef} className="infiniteSentinel" type="button" disabled={loadingSearch} onClick={loadMore}>
+          <strong>{loadingSearch ? t.loadingMore : t.scrollForMore}</strong>
+          <small>{prettyNumber(items.length)} / {prettyNumber(total)}</small>
+        </button>
+      ) : (
+        <div className="infiniteSentinel infiniteComplete" role="status">
+          <strong>{t.noMoreMedia}</strong>
+          <small>{prettyNumber(items.length)} / {prettyNumber(total)}</small>
+        </div>
+      )}
     </section>
   );
 }

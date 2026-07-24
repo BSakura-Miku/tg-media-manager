@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_MEDIA_FILTERS,
   addRecentSearch,
+  advanceInfiniteOffset,
   appendUniqueMediaItems,
   buildFreshQuickFindPreset,
   buildQuickFindPreset,
@@ -124,6 +125,13 @@ describe('media pagination', () => {
       hasNext: false,
     });
     expect(pageWindow(0, 0, 48)).toMatchObject({ page: 1, pageCount: 1, start: 0, end: 0 });
+  });
+
+  it('advances infinite-scroll offsets by the received batch size', () => {
+    expect(advanceInfiniteOffset(0, 48)).toBe(48);
+    expect(advanceInfiniteOffset(48, 48)).toBe(96);
+    expect(advanceInfiniteOffset(96, 13)).toBe(109);
+    expect(advanceInfiniteOffset(-1, Number.NaN)).toBe(0);
   });
 });
 

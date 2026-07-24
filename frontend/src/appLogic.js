@@ -110,6 +110,12 @@ export function appendUniqueMediaItems(existingItems, incomingItems) {
   };
 }
 
+export function advanceInfiniteOffset(offset, receivedCount) {
+  const current = Math.max(0, Math.floor(Number(offset) || 0));
+  const received = Math.max(0, Math.floor(Number(receivedCount) || 0));
+  return current + received;
+}
+
 export function pageWindow(offset, total, pageSize = 48) {
   const size = Math.max(1, Math.floor(Number(pageSize) || 1));
   const count = Math.max(0, Math.floor(Number(total) || 0));

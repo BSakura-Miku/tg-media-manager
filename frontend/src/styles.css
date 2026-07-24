@@ -4005,6 +4005,22 @@ button:active {
   background: var(--panel-2);
   color: var(--muted);
   overflow-anchor: none;
+  gap: 3px;
+  min-height: 54px;
+}
+
+.infiniteSentinel strong,
+.infiniteSentinel small {
+  display: block;
+}
+
+.infiniteSentinel small {
+  color: var(--soft);
+  font-variant-numeric: tabular-nums;
+}
+
+.infiniteComplete {
+  opacity: .72;
 }
 
 .infiniteSentinel:not(:disabled):hover {
