@@ -116,6 +116,17 @@ export function advanceInfiniteOffset(offset, receivedCount) {
   return current + received;
 }
 
+export function isInfiniteScrollSentinelNearViewport(rect, viewportHeight, preload = 1000) {
+  const top = Number(rect?.top);
+  const bottom = Number(rect?.bottom);
+  const height = Math.max(0, Number(viewportHeight) || 0);
+  const margin = Math.max(0, Number(preload) || 0);
+  return Number.isFinite(top)
+    && Number.isFinite(bottom)
+    && bottom >= -margin
+    && top <= height + margin;
+}
+
 export function pageWindow(offset, total, pageSize = 48) {
   const size = Math.max(1, Math.floor(Number(pageSize) || 1));
   const count = Math.max(0, Math.floor(Number(total) || 0));

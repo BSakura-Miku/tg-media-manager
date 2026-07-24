@@ -52,6 +52,7 @@ import {
   buildFreshQuickFindPreset,
   buildQuickFindPreset,
   formatFaceDistance,
+  isInfiniteScrollSentinelNearViewport,
   isCancelledJob,
   isInterruptedJob,
   isStaleJob,
@@ -3369,7 +3370,15 @@ function RandomFlowPanel({ mediaResults, loadRandomMedia, onDeleted, onPatched, 
       if (entries.some(entry => entry.isIntersecting)) loadMore();
     }, { rootMargin: '1000px 0px' });
     observer.observe(sentinel);
-    return () => observer.disconnect();
+    const frame = window.requestAnimationFrame(() => {
+      if (isInfiniteScrollSentinelNearViewport(sentinel.getBoundingClientRect(), window.innerHeight)) {
+        loadMore();
+      }
+    });
+    return () => {
+      window.cancelAnimationFrame(frame);
+      observer.disconnect();
+    };
   }, [hasMore, items.length, loadingSearch, seed]);
 
   return (

@@ -7,6 +7,7 @@ import {
   buildFreshQuickFindPreset,
   buildQuickFindPreset,
   formatFaceDistance,
+  isInfiniteScrollSentinelNearViewport,
   isStaleJob,
   jobKind,
   jobNeedsAttention,
@@ -132,6 +133,12 @@ describe('media pagination', () => {
     expect(advanceInfiniteOffset(48, 48)).toBe(96);
     expect(advanceInfiniteOffset(96, 13)).toBe(109);
     expect(advanceInfiniteOffset(-1, Number.NaN)).toBe(0);
+  });
+
+  it('continues loading while the sentinel remains inside the preload range', () => {
+    expect(isInfiniteScrollSentinelNearViewport({ top: 1549, bottom: 1603 }, 1692)).toBe(true);
+    expect(isInfiniteScrollSentinelNearViewport({ top: 2800, bottom: 2854 }, 1692)).toBe(false);
+    expect(isInfiniteScrollSentinelNearViewport({ top: -1200, bottom: -1146 }, 1692)).toBe(false);
   });
 });
 
