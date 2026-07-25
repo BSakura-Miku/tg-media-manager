@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import {
@@ -51,6 +51,7 @@ import {
   appendUniqueMediaItems,
   buildFreshQuickFindPreset,
   buildQuickFindPreset,
+  distributeMasonryItems,
   formatFaceDistance,
   isInfiniteScrollSentinelNearViewport,
   isCancelledJob,
@@ -58,6 +59,8 @@ import {
   isStaleJob,
   jobKind,
   jobNeedsAttention,
+  masonryColumnCount,
+  mediaAspectRatio,
   pageHash,
   pageWindow,
   parsePageHash,
@@ -1496,10 +1499,7 @@ function estimatedMediaTotal(summary, mediaResults) {
 }
 
 function initialAspect(item) {
-  const width = Number(item?.width || 0);
-  const height = Number(item?.height || 0);
-  if (width > 0 && height > 0) return Math.max(0.38, Math.min(3.2, width / height));
-  return item?.media_type === 'video' ? 16 / 9 : 4 / 5;
+  return mediaAspectRatio(item);
 }
 
 const MediaThumbImage = React.memo(function MediaThumbImage({ item, className = 'mediaThumb', label = '', priority = false }) {
@@ -3551,7 +3551,41 @@ function MediaGrid({ items, mediaZoom, onDeleted, onPatched, t }) {
   const [detail, setDetail] = useState(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState('');
+  const [columnCount, setColumnCount] = useState(1);
+  const gridRef = useRef(null);
   const requestRef = useRef(0);
+  const hasItems = Boolean(items?.length);
+  useLayoutEffect(() => {
+    const grid = gridRef.current;
+    if (!grid) return undefined;
+    const update = width => {
+      const gap = width <= 760 ? 8 : 18;
+      setColumnCount(current => {
+        const next = masonryColumnCount(width, mediaZoom, gap);
+        return current === next ? current : next;
+      });
+    };
+    update(grid.getBoundingClientRect().width);
+    if (typeof ResizeObserver === 'undefined') {
+      const onResize = () => update(grid.getBoundingClientRect().width);
+      window.addEventListener('resize', onResize);
+      return () => window.removeEventListener('resize', onResize);
+    }
+    const observer = new ResizeObserver(entries => {
+      const width = entries[0]?.contentRect?.width;
+      if (width) update(width);
+    });
+    observer.observe(grid);
+    return () => observer.disconnect();
+  }, [mediaZoom, hasItems]);
+  const columns = useMemo(
+    () => distributeMasonryItems(items, columnCount),
+    [items, columnCount],
+  );
+  const priorityIds = useMemo(
+    () => new Set((items || []).slice(0, 8).map(item => item.id)),
+    [items],
+  );
   async function open(item) {
     const requestId = requestRef.current + 1;
     requestRef.current = requestId;
@@ -3577,29 +3611,33 @@ function MediaGrid({ items, mediaZoom, onDeleted, onPatched, t }) {
     onPatched?.(data);
     return data;
   }
-  if (!items?.length) return <Empty label={t.noRows} />;
+  if (!hasItems) return <Empty label={t.noRows} />;
   return (
     <>
-      <div className="mediaGrid" style={{ '--media-card-width': `${Number(mediaZoom || 280)}px` }}>
-        {items.map((item, index) => (
-          <button className="mediaCard" key={item.id} data-media-id={item.id} aria-label={`${item.media_type || 'media'} ${item.filename || item.id}`} onClick={() => open(item)}>
-            <MediaThumbImage item={item} priority={index < 8} />
-            <div className="mediaMeta">
-              <strong>{item.author || item.person || item.filename}</strong>
-              <p>{item.filename}</p>
-              {(item.semantic_score || item.match_reasons?.length) && (
-                <div className="matchReasons">
-                  {item.semantic_score && <span>{t.semanticScore || 'Semantic'} {Number(item.semantic_score).toFixed(2)}</span>}
-                  {(item.match_reasons || []).slice(0, 3).map(reason => <span key={reason}>{reason}</span>)}
+      <div ref={gridRef} className="mediaGrid" style={{ '--media-card-width': `${Number(mediaZoom || 280)}px`, '--media-columns': columnCount }}>
+        {columns.map((column, columnIndex) => (
+          <div className="mediaMasonryColumn" key={`media-column-${columnIndex}`}>
+            {column.map(item => (
+              <button className="mediaCard" key={item.id} data-media-id={item.id} aria-label={`${item.media_type || 'media'} ${item.filename || item.id}`} onClick={() => open(item)}>
+                <MediaThumbImage item={item} priority={priorityIds.has(item.id)} />
+                <div className="mediaMeta">
+                  <strong>{item.author || item.person || item.filename}</strong>
+                  <p>{item.filename}</p>
+                  {(item.semantic_score || item.match_reasons?.length) && (
+                    <div className="matchReasons">
+                      {item.semantic_score && <span>{t.semanticScore || 'Semantic'} {Number(item.semantic_score).toFixed(2)}</span>}
+                      {(item.match_reasons || []).slice(0, 3).map(reason => <span key={reason}>{reason}</span>)}
+                    </div>
+                  )}
+                  <div className="faceStats">
+                    <span>{item.media_type}</span>
+                    {item.quality && <span>{item.quality}</span>}
+                    {item.scene && <span>{item.scene}</span>}
+                  </div>
                 </div>
-              )}
-              <div className="faceStats">
-                <span>{item.media_type}</span>
-                {item.quality && <span>{item.quality}</span>}
-                {item.scene && <span>{item.scene}</span>}
-              </div>
-            </div>
-          </button>
+              </button>
+            ))}
+          </div>
         ))}
       </div>
       {selected && <MediaViewer item={selected} detail={detail} loading={detailLoading} error={detailError} reload={reloadSelected} onDeleted={onDeleted} onPatched={onPatched} close={() => { requestRef.current += 1; setSelected(null); setDetail(null); setDetailError(''); }} t={t} />}

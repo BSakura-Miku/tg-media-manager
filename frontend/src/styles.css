@@ -2974,10 +2974,17 @@ button:active {
 
 .mediaGrid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--media-card-width, 280px)), 1fr));
+  grid-template-columns: repeat(var(--media-columns, 1), minmax(0, 1fr));
   align-items: start;
   gap: 18px;
   min-height: 180px;
+}
+
+.mediaMasonryColumn {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
 }
 
 .mediaZoomControl {
@@ -4314,9 +4321,13 @@ nav button {
 
   .mediaGrid {
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(var(--media-columns, 2), minmax(0, 1fr));
     column-count: initial;
     column-width: auto;
+    gap: 8px;
+  }
+
+  .mediaMasonryColumn {
     gap: 8px;
   }
 

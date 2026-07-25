@@ -127,6 +127,38 @@ export function isInfiniteScrollSentinelNearViewport(rect, viewportHeight, prelo
     && top <= height + margin;
 }
 
+export function mediaAspectRatio(item) {
+  const width = Number(item?.width || 0);
+  const height = Number(item?.height || 0);
+  if (width > 0 && height > 0) return Math.max(0.38, Math.min(3.2, width / height));
+  return item?.media_type === 'video' ? 16 / 9 : 4 / 5;
+}
+
+export function masonryColumnCount(containerWidth, targetWidth, gap = 18) {
+  const width = Math.max(0, Number(containerWidth) || 0);
+  const target = Math.max(1, Number(targetWidth) || 280);
+  const gutter = Math.max(0, Number(gap) || 0);
+  const fitted = Math.max(1, Math.floor((width + gutter) / (target + gutter)));
+  if (width >= 340 && width <= 760) return Math.max(2, fitted);
+  return fitted;
+}
+
+export function distributeMasonryItems(items, columnCount, gapWeight = 0.08) {
+  const source = Array.isArray(items) ? items : [];
+  const count = Math.max(1, Math.floor(Number(columnCount) || 1));
+  const columns = Array.from({ length: count }, () => []);
+  const heights = Array.from({ length: count }, () => 0);
+  source.forEach(item => {
+    let shortest = 0;
+    for (let index = 1; index < count; index += 1) {
+      if (heights[index] < heights[shortest]) shortest = index;
+    }
+    columns[shortest].push(item);
+    heights[shortest] += (1 / mediaAspectRatio(item)) + gapWeight;
+  });
+  return columns;
+}
+
 export function pageWindow(offset, total, pageSize = 48) {
   const size = Math.max(1, Math.floor(Number(pageSize) || 1));
   const count = Math.max(0, Math.floor(Number(total) || 0));

@@ -6,11 +6,14 @@ import {
   appendUniqueMediaItems,
   buildFreshQuickFindPreset,
   buildQuickFindPreset,
+  distributeMasonryItems,
   formatFaceDistance,
   isInfiniteScrollSentinelNearViewport,
   isStaleJob,
   jobKind,
   jobNeedsAttention,
+  masonryColumnCount,
+  mediaAspectRatio,
   pageWindow,
   pageHash,
   parsePageHash,
@@ -139,6 +142,30 @@ describe('media pagination', () => {
     expect(isInfiniteScrollSentinelNearViewport({ top: 1549, bottom: 1603 }, 1692)).toBe(true);
     expect(isInfiniteScrollSentinelNearViewport({ top: 2800, bottom: 2854 }, 1692)).toBe(false);
     expect(isInfiniteScrollSentinelNearViewport({ top: -1200, bottom: -1146 }, 1692)).toBe(false);
+  });
+
+  it('packs mixed media into stable shortest-first masonry columns', () => {
+    const items = [
+      { id: 1, width: 100, height: 300 },
+      { id: 2, width: 300, height: 100 },
+      { id: 3, width: 100, height: 100 },
+      { id: 4, width: 100, height: 200 },
+    ];
+    const first = distributeMasonryItems(items, 2);
+    const appended = distributeMasonryItems([...items, { id: 5, width: 200, height: 100 }], 2);
+
+    expect(first.map(column => column.map(item => item.id))).toEqual([[1], [2, 3, 4]]);
+    expect(appended[0].slice(0, first[0].length).map(item => item.id)).toEqual(first[0].map(item => item.id));
+    expect(appended[1].slice(0, first[1].length).map(item => item.id)).toEqual(first[1].map(item => item.id));
+    expect(appended.flat().map(item => item.id).sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it('derives responsive column counts and bounded media ratios', () => {
+    expect(masonryColumnCount(830, 180, 18)).toBe(4);
+    expect(masonryColumnCount(360, 280, 8)).toBe(2);
+    expect(masonryColumnCount(320, 280, 8)).toBe(1);
+    expect(mediaAspectRatio({ width: 10, height: 1000 })).toBe(0.38);
+    expect(mediaAspectRatio({ media_type: 'video' })).toBe(16 / 9);
   });
 });
 
