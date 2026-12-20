@@ -39,6 +39,7 @@ from .metadata import (
     set_manual_author,
     set_media_favorite,
     soft_delete_media,
+    restore_media,
     similar_media,
     similarity_groups,
     subtitle_for_media,
@@ -65,6 +66,7 @@ except Exception:
 
 @asynccontextmanager
 async def app_lifespan(_app: FastAPI):
+    os.environ.setdefault("APP_DB", "/data/tg_media_manager.sqlite3")
     init_db()
     mark_interrupted_jobs()
     for warning in auth_security_status()["security_warnings"]:
@@ -841,9 +843,9 @@ def cached_media_record(media_id: int) -> dict:
             """
             SELECT id, path, root, relative_path, filename, media_type, resolution, quality
             FROM media_items
-            WHERE id=?
+            WHERE id=? AND root=? AND risk_state='normal' AND missing_since IS NULL
             """,
-            (media_id,),
+            (media_id,str(output_root())),
         ).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="Media not found")
@@ -1700,7 +1702,7 @@ def api_similar_media(media_id: int, limit: int = Query(40, ge=1, le=120)) -> di
 
 def checked_media_detail(media_id: int) -> dict:
     detail = media_detail(media_id)
-    if detail is None:
+    if detail is None or detail.get("missing_since") or detail.get("risk_state") != "normal":
         raise HTTPException(status_code=404, detail="Media not found")
     path = Path(detail["path"]).resolve()
     try:
@@ -1753,6 +1755,22 @@ def api_media_author(media_id: int, req: ManualAuthorRequest) -> dict:
         return set_manual_author(media_id, req.author)
     except KeyError:
         raise HTTPException(status_code=404, detail="Media not found")
+
+
+@app.get("/api/recycle-bin")
+def recycle_bin():
+    with connect() as conn:
+        rows = conn.execute("""SELECT id,filename,updated_at FROM media_items
+            WHERE root=? AND risk_state='deleted' ORDER BY updated_at DESC""", (str(output_root()),)).fetchall()
+    return rows_to_dicts(rows)
+
+
+@app.post("/api/media/{media_id}/restore")
+def api_restore_media(media_id: int):
+    try:
+        return restore_media(media_id)
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @app.delete("/api/media/{media_id}")

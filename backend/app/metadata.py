@@ -22,6 +22,7 @@ from typing import Callable
 
 from .db import connect, get_settings, init_db, snapshot
 from backend.core.tg_media_library import flags_for
+from backend.core import file_operations as operations
 from .subtitles import contains_translation, normalize_language_code, regroup_word_segments, subtitle_quality_report
 
 try:
@@ -445,6 +446,44 @@ CancelCheck = Callable[[], bool]
 def rebuild_metadata_index(root: Path | None = None, progress: ProgressCallback | None = None, cancel_check: CancelCheck | None = None) -> dict:
     init_db()
     root = root or output_root()
+    with operations.writer(root):
+        operations.reconcile(root, source_root=Path(get_settings().get("media_root") or os.getenv("MEDIA_ROOT") or root))
+        return _rebuild(root, progress, cancel_check)
+
+
+def reconcile_renames(root, entries):
+    """Match only unambiguous, fully hashed external renames."""
+    with connect() as conn:
+        old = {r["path"]: r for r in conn.execute(
+            "SELECT id,path,size_bytes,sha256,risk_state FROM media_items WHERE root=?", (str(root),))}
+    paths = {str(path) for path,_ in entries}
+    missing = defaultdict(list)
+    for name in old.keys() - paths:
+        row = old[name]
+        if row["sha256"] and row["risk_state"] == "normal":
+            missing[(row["size_bytes"], row["sha256"])].append(row)
+    if not missing:
+        return
+    candidates = defaultdict(list)
+    sizes = {k[0] for k in missing}
+    for name in paths - old.keys():
+        path = Path(name)
+        size = path.stat().st_size
+        if size in sizes:
+            candidates[(size,sha256_file(path))].append(path)
+    with connect() as conn:
+        for key, rows in missing.items():
+            if len(rows) != 1 or len(candidates[key]) != 1:
+                continue
+            row, path = rows[0], candidates[key][0]
+            conn.execute("""UPDATE media_items SET path=?,mtime=?,mtime_ns=?,relative_path=?,filename=?
+                         WHERE id=? AND path=?""", (str(path),path.stat().st_mtime,path.stat().st_mtime_ns,
+                         str(path.relative_to(root)),path.name,row["id"],row["path"]))
+            conn.execute("INSERT INTO media_operations(media_id,operation,detail) VALUES(?, 'external_rename', ?)",
+                         (row["id"],str(path.relative_to(root))))
+
+
+def _rebuild(root, progress, cancel_check):
     with connect() as conn:
         previous = conn.execute("SELECT COUNT(*) FROM media_items WHERE root=? AND missing_since IS NULL", (str(root),)).fetchone()[0]
     identity = check_library(root, previous)
@@ -461,6 +500,7 @@ def rebuild_metadata_index(root: Path | None = None, progress: ProgressCallback 
             from .db import save_settings
             snapshot(day)
             save_settings({"snapshot_day": day})
+    reconcile_renames(root, entries)
     if progress:
         progress("index-metadata", 0, total, "")
     seen_paths: set[str] = set()
@@ -1698,33 +1738,25 @@ def soft_delete_media(media_id: int) -> dict:
         raise FileNotFoundError("media file missing")
     type_dir = "Videos" if media.get("media_type") == "video" else "Photos" if media.get("media_type") == "photo" else "Other"
     target_dir = root / "_REVIEW" / "Deleted" / type_dir
-    target_dir.mkdir(parents=True, exist_ok=True)
+    from uuid import uuid4
     target = target_dir / source.name
     if target.exists():
-        target = target_dir / f"{source.stem}_{media_id}{source.suffix}"
-    shutil.move(str(source), str(target))
-    relative_path = str(target.relative_to(root))
-    with connect() as conn:
-        conn.execute(
-            """
-            UPDATE media_items
-            SET path=?, relative_path=?, filename=?, normalized_path=?, risk_state='deleted', updated_at=CURRENT_TIMESTAMP
-            WHERE id=?
-            """,
-            (str(target), relative_path, target.name, relative_path, media_id),
-        )
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO media_tags (media_id, tag, category, confidence, source, state)
-            VALUES (?, 'Deleted', 'system', 1.0, 'manual', 'confirmed')
-            """,
-            (media_id,),
-        )
-        conn.execute(
-            "INSERT INTO media_operations (media_id, operation, detail) VALUES (?, 'soft_delete', ?)",
-            (media_id, relative_path),
-        )
-    return {"ok": True, "media_id": media_id, "path": relative_path}
+        target = target_dir / f"{source.stem}_{media_id}_{uuid4().hex[:8]}{source.suffix}"
+    batch = uuid4().hex
+    with operations.writer(root):
+        operations.move(root,source,target,batch=batch,kind="delete",media_id=media_id)
+    return {"ok": True, "media_id": media_id, "path": str(target.relative_to(root)), "batch": batch}
+
+
+def restore_media(media_id: int):
+    root = output_root().resolve()
+    with operations.writer(root), operations.journal(root) as conn:
+        row = conn.execute("""SELECT batch FROM file_moves WHERE library=? AND media_id=?
+            AND kind='delete' AND state='done' ORDER BY id DESC LIMIT 1""", (str(root),media_id)).fetchone()
+        if not row:
+            raise ValueError("No verified delete record")
+        operations.undo(root,row[0],deleted_id=media_id)
+    return {"ok": True, "media_id": media_id}
 
 
 def media_query(

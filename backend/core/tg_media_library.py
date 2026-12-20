@@ -5,6 +5,12 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
+import sys
+from uuid import uuid4
+from dataclasses import field
+if __package__ in {None, ""}:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from backend.core import file_operations as operations
 import argparse
 import csv
 import hashlib
@@ -13,7 +19,6 @@ import json
 import math
 import os
 import re
-import shutil
 import subprocess
 import time
 from io import StringIO
@@ -291,6 +296,10 @@ class Config:
     output_root: Path | None = None
     source_dirs: list[str] | None = None
     fast: bool = True
+    batch: str = field(default_factory=lambda: os.environ.get("TGMM_BATCH") or uuid4().hex)
+
+    def move(self, src, dst, **kwargs):
+        return operations.move(self.library_root, src, dst, batch=self.batch, **kwargs)
 
     @property
     def library_root(self) -> Path:
@@ -591,7 +600,8 @@ def ensure_dirs(config: Config) -> None:
     for directory in [
         config.manifests,
         config.review / "UnknownActor",
-
+        config.review / "NeedsManualCheck",
+        config.review / "Duplicates",
         config.library_root / "Actors",
         config.library_root / "Mixed",
     ]:
@@ -603,14 +613,15 @@ def iter_source_files(config: Config):
     if not sources:
         sources = [config.root]
     for source in sources:
-        if not source.exists():
-            continue
+        source.resolve().relative_to(config.root.resolve())
+        if not source.is_dir():
+            raise OSError("Configured source unavailable")
         for dirpath, dirnames, filenames in os.walk(source):
             current = Path(dirpath)
             dirnames[:] = [d for d in dirnames if not (current == config.root and d in ORGANIZED_TOPS)]
             for filename in filenames:
                 path = current / filename
-                if path.is_file():
+                if not path.is_symlink() and path.is_file():
                     yield path
 
 
@@ -891,6 +902,8 @@ def apply_plan(config: Config, limit: int | None, include_review: bool) -> None:
     for row in dict_rows_from_csv(plan):
             if row["action"] != "move":
                 continue
+            if "needs_age_review" in row.get("flags", "") and not row["planned_path"].startswith("_REVIEW/NeedsManualCheck/"):
+                continue
             if not include_review and row["planned_path"].startswith("_REVIEW/NeedsManualCheck"):
                 continue
             src = config.root / row["original_path"]
@@ -911,11 +924,12 @@ def apply_plan(config: Config, limit: int | None, include_review: bool) -> None:
         for row in rows:
             src = config.root / row["original_path"]
             dst = config.library_root / row["planned_path"]
-            dst.parent.mkdir(parents=True, exist_ok=True)
+            operations.checked(config.root, src)
+            operations.checked(config.library_root, dst)
             before = partial_hash(src)
             if before.startswith("ERR_") or before != row["hash"] or src.stat().st_size != int(row["size_bytes"]):
                 raise ValueError("Source changed since scan; regenerate move plan")
-            shutil.move(str(src), str(dst))
+            config.move(src, dst, source_root=config.root, kind="apply")
             after = partial_hash(dst)
             if before == after == row["hash"]:
                 status = "moved"
@@ -936,8 +950,9 @@ def apply_plan(config: Config, limit: int | None, include_review: bool) -> None:
                     "status": status,
                 }
             )
+            handle.flush()
             moved += 1
-    print(f"moved {moved} files")
+    print(f"moved {moved} files batch={config.batch}")
     if moved:
         refresh_state(config)
 
@@ -956,10 +971,11 @@ def rollback(config: Config, limit: int | None) -> None:
         dst = config.root / row["original_path"]
         if not src.exists() or dst.exists():
             continue
+        operations.checked(config.library_root, src)
+        operations.checked(config.root, dst)
         if not row.get("hash_after") or partial_hash(src) != row["hash_after"]:
             raise ValueError("Rollback source changed")
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(src), str(dst))
+        config.move(src, dst, destination_root=config.root, kind="legacy-rollback")
         moved += 1
         if limit and moved >= limit:
             break
@@ -1050,9 +1066,8 @@ def classify_keywords(config: Config) -> None:
             kind = "Videos" if file_path.suffix.lower() in VIDEO_EXT else "Photos"
             dest = config.review / "Keywords" / category / kind / file_path.name
             dest = unique_destination(dest)
-            dest.parent.mkdir(parents=True, exist_ok=True)
             try:
-                shutil.move(str(file_path), str(dest))
+                config.move(file_path, dest)
                 moved[category] += 1
             except FileNotFoundError:
                 continue
@@ -2165,8 +2180,7 @@ def write_face_move_plan(config: Config, apply: bool) -> None:
         dest = unique_destination(dest)
         rows.append({"action": "move", "face_group": group, "actor_name": actor, "source": media, "destination": rel(config.library_root, dest)})
         if apply:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(src), str(dest))
+            config.move(src, dest)
             moved += 1
     out = config.manifests / "face_move_plan.csv"
     with out.open("w", newline="", encoding="utf-8-sig") as handle:
@@ -2353,8 +2367,7 @@ def move_actor_media(config: Config, old_actor: str, new_actor: str | None) -> i
             continue
         for src in sorted([path for path in media_dir.rglob("*") if path.is_file()]):
             dest = unique_destination(base_dest / media_dir_name / src.name)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(src), str(dest))
+            config.move(src, dest)
             moved += 1
     clean_empty_dirs(config)
     return moved
@@ -2713,8 +2726,7 @@ def apply_vision_labels(config: Config, min_score: float, apply: bool) -> None:
             "representative_frame": row.get("representative_frame", ""),
         })
         if apply:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(src), str(dest))
+            config.move(src, dest)
             moved += 1
     out = config.manifests / "vision_move_plan.csv"
     with out.open("w", newline="", encoding="utf-8-sig") as handle:
@@ -2761,8 +2773,7 @@ def dedupe_organized(config: Config, apply: bool) -> None:
                     "size_bytes": str(duplicate.stat().st_size),
                 })
                 if apply:
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(duplicate), str(dest))
+                    config.move(duplicate, dest)
                     moved += 1
     out = config.manifests / "organized_duplicates.csv"
     with out.open("w", newline="", encoding="utf-8-sig") as handle:
@@ -2783,8 +2794,7 @@ def organize_review(config: Config) -> None:
         for path in sorted([p for p in needs.rglob("*") if p.is_file()]):
             if path.suffix.lower() not in VIDEO_EXT | PHOTO_EXT:
                 dest = unique_destination(config.review / "NonMedia" / path.name)
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(path), str(dest))
+                config.move(path, dest)
                 non_media += 1
     classify_keywords(config)
     dedupe_organized(config, apply=True)
@@ -2813,15 +2823,14 @@ def normalize_organized(config: Config) -> None:
                     ym = date_from_media_filename(file_path)
                     dest = config.review / "UnknownActor" / unknown_kind / ym / file_path.name
                     dest = unique_destination(dest)
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(file_path), str(dest))
+                    config.move(file_path, dest)
                     moved_to_unknown += 1
                 else:
                     dest = media_dir / file_path.name
                     if file_path.parent == media_dir:
                         continue
                     dest = unique_destination(dest)
-                    shutil.move(str(file_path), str(dest))
+                    config.move(file_path, dest)
                     flattened += 1
     clean_empty_dirs(config)
     print(f"moved_to_unknown {moved_to_unknown}")
@@ -2846,6 +2855,8 @@ def parse_args() -> argparse.Namespace:
 
     rollback_cmd = sub.add_parser("rollback")
     rollback_cmd.add_argument("--limit", type=int)
+    rollback_cmd.add_argument("--batch")
+    sub.add_parser("recover-moves")
 
     frames_cmd = sub.add_parser("extract-frames")
     frames_cmd.add_argument("--limit", type=int)
@@ -2906,12 +2917,31 @@ def main() -> None:
     output_root = Path(args.output_root) if args.output_root else None
     source_dirs = [item.strip() for item in args.source_dirs.split(",") if item.strip()] if args.source_dirs else None
     config = Config(root=Path(args.root), output_root=output_root, source_dirs=source_dirs, fast=not getattr(args, "full_media_probe", False))
+    if not config.root.is_dir() or not config.library_root.is_dir():
+        raise OSError("Source or output directory unavailable")
+    if args.command in {"apply", "classify-keywords", "normalize-organized", "organize-review", "rollback",
+                        "rename-actor", "exclude-actor", "recover-moves"} or getattr(args, "apply", False):
+        with operations.writer(config.library_root):
+            print(f"batch={config.batch}", flush=True)
+            dispatch(config, args)
+    else:
+        dispatch(config, args)
+
+
+def dispatch(config, args):
     if args.command == "scan":
         scan(config)
     elif args.command == "apply":
         apply_plan(config, args.limit, args.include_review)
     elif args.command == "rollback":
-        rollback(config, args.limit)
+        if args.batch:
+            print("reversed", operations.undo(config.library_root, args.batch, source_root=config.root, limit=args.limit))
+        elif args.limit and args.limit > 0:
+            rollback(config, args.limit)
+        else:
+            raise ValueError("Specify --batch or a positive --limit")
+    elif args.command == "recover-moves":
+        print("reconciled", operations.reconcile(config.library_root, source_root=config.root))
     elif args.command == "clean-empty-dirs":
         clean_empty_dirs(config)
     elif args.command == "normalize-organized":

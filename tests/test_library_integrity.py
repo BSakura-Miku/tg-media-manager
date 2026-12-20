@@ -95,3 +95,62 @@ class LibraryTests(unittest.TestCase):
         steps = jobs.ALLOWED_COMMANDS["workflow-full-library"]
         self.assertLess(steps.index(["__metadata_backfill__"]), steps.index(["__similarity_index__"]))
         self.assertLess(steps.index(["__metadata_index__"]), steps.index(["__transcribe__"]))
+
+    def test_batch_restore_keeps_id_and_transcript(self):
+        self.index()
+        mid = self.items()[0]["id"]
+        media.set_media_favorite(mid, True)
+        with db.connect() as conn:
+            conn.execute("INSERT INTO media_transcripts(media_id,text) VALUES (?, 'demo')", (mid,))
+        cfg = core.Config(self.root)
+        dest = self.root / "Actors/A/Videos/one.mp4"
+        cfg.move(self.path, dest)
+        cfg.move(dest, dest.with_name("two.mp4"))
+        self.index()
+        self.assertEqual(core.operations.undo(self.root, cfg.batch), 2)
+        self.index()
+        self.assertEqual(self.items()[0]["id"], mid)
+        self.assertEqual(media.media_query()["items"][0]["favorite"], 1)
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT text FROM media_transcripts WHERE media_id=?", (mid,)).fetchone()[0], "demo")
+        self.assertEqual(self.path.read_bytes(), b"one")
+
+    def test_delete_restore_and_conflict(self):
+        self.index()
+        mid = self.items()[0]["id"]
+        media.soft_delete_media(mid)
+        self.path.write_bytes(b"other")
+        with self.assertRaises(FileExistsError):
+            media.restore_media(mid)
+        self.assertEqual(self.path.read_bytes(), b"other")
+        self.path.unlink()
+        media.restore_media(mid)
+        self.assertEqual(media.media_query()["items"][0]["id"], mid)
+
+    def test_interrupted_finalization_and_modified_rollback(self):
+        self.index()
+        cfg = core.Config(self.root)
+        dest = self.root / "new.mp4"
+        with patch.object(core.operations, "finalize", side_effect=OSError("interrupt")):
+            with self.assertRaises(OSError):
+                cfg.move(self.path, dest)
+        self.assertEqual(core.operations.reconcile(self.root), 1)
+        self.assertEqual(self.items()[0]["path"], str(dest))
+        dest.write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            core.operations.undo(self.root, cfg.batch)
+
+    def test_external_rename_verified_only(self):
+        self.index()
+        media.backfill_media_hashes(self.root)
+        mid = self.items()[0]["id"]
+        self.path.rename(self.root / "new.mp4")
+        self.index()
+        self.assertEqual([item["id"] for item in self.items()], [mid])
+
+    def test_root_boundary_and_lock(self):
+        with self.assertRaises(ValueError):
+            core.Config(self.root).move(self.path, self.root.parent / "outside.mp4")
+        with core.operations.writer(self.root):
+            with self.assertRaises(RuntimeError):
+                self.index()

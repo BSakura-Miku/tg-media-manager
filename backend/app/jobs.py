@@ -540,6 +540,7 @@ def run_job(job_id: int, command: str, options: dict | None = None) -> None:
         steps = [steps]
     base_args = [sys.executable, str(core_script()), "--root", media_root, "--output-root", output_root]
     env = hardware_env(settings)
+    env["TGMM_BATCH"] = f"job-{job_id}"
     cancel = cancel_file(job_id)
     try:
         cancel.unlink()
