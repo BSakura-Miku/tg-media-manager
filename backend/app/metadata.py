@@ -20,7 +20,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Callable
 
-from .db import connect, get_settings, init_db
+from .db import connect, get_settings, init_db, snapshot
+from backend.core.tg_media_library import flags_for
 from .subtitles import contains_translation, normalize_language_code, regroup_word_segments, subtitle_quality_report
 
 try:
@@ -271,17 +272,44 @@ def trace_original_source(root: Path, rel_path: str, hash_value: str = "", hash8
 
 
 def iter_media_files(root: Path):
-    if not root.exists():
-        return
-    for path in root.rglob("*"):
-        if not path.is_file():
-            continue
-        if any(part in SKIP_DIRS for part in path.parts):
-            continue
-        media_type = media_type_for(path)
-        if media_type == "other":
-            continue
-        yield path, media_type
+    def fail(exc):
+        raise exc
+    for base, dirs, files in os.walk(root, onerror=fail):
+        dirs[:] = [name for name in dirs if name not in SKIP_DIRS]
+        for name in files:
+            path = Path(base) / name
+            kind = media_type_for(path)
+            if kind != "other" and not path.is_symlink() and path.is_file():
+                yield path, kind
+
+
+def check_library(root: Path, existing_count: int) -> tuple[int, int]:
+    from uuid import uuid4
+    if not root.is_dir():
+        raise OSError("Media directory unavailable")
+    marker = root / "_MANIFESTS" / ".tgmm-library"
+    key = f"library_id:{root}"
+    with connect() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        if row:
+            if marker.read_text().strip() != row[0]:
+                raise OSError("Media library identity mismatch")
+        else:
+            if existing_count and not marker.exists():
+                # Legacy libraries must have surviving paths before first enrollment.
+                paths = conn.execute("SELECT path FROM media_items WHERE root=?", (str(root),))
+                if not any(Path(item[0]).is_file() for item in paths):
+                    raise OSError("Cannot identify legacy media library")
+            marker.parent.mkdir(exist_ok=True)
+            if not marker.exists():
+                with marker.open("x") as handle:
+                    handle.write(uuid4().hex)
+            value = marker.read_text().strip()
+            if not re.fullmatch("[0-9a-f]{32}", value):
+                raise OSError("Invalid media library marker")
+            conn.execute("INSERT INTO settings(key,value) VALUES (?,?)", (key,value))
+    stat = root.stat()
+    return stat.st_dev, stat.st_ino
 
 
 def infer_author_from_path(root: Path, path: Path) -> str:
@@ -318,13 +346,14 @@ def upsert_media(conn, root: Path, path: Path, media_type: str, manifest: dict, 
     height = int(float(manifest["height"])) if manifest.get("height") else None
     duration = float(manifest["duration"]) if manifest.get("duration") else None
     existing = conn.execute(
-        "SELECT width, height, duration, resolution, original_name, sha256, hash8 FROM media_items WHERE path=?",
-        (str(path),),
+        "SELECT * FROM media_items WHERE path=?", (str(path),)
     ).fetchone()
-    preserved_sha256 = str(existing["sha256"] or "") if existing is not None else ""
-    preserved_hash8 = str(existing["hash8"] or "") if existing is not None else ""
-    sha256 = str(manifest.get("hash") or preserved_sha256)
-    hash8 = str(manifest.get("hash8") or preserved_hash8 or sha256[:8])
+    same = existing is not None and existing["size_bytes"] == stat.st_size and (
+        existing["mtime_ns"] == stat.st_mtime_ns if existing["mtime_ns"] is not None else existing["mtime"] == stat.st_mtime
+    )
+    sha256 = existing["sha256"] if same else ""
+    quick = manifest.get("hash") or (existing["quick_hash"] if same else "")
+    hash8 = manifest.get("hash8") or (existing["hash8"] if same else "") or quick[:8] or sha256[:8]
     original_trace = trace_original_source(root, rel_path, sha256, hash8, path.name)
     traced_original = (
         original_trace.get("display_original_name")
@@ -339,12 +368,21 @@ def upsert_media(conn, root: Path, path: Path, media_type: str, manifest: dict, 
         original_name = existing_original
     else:
         original_name = traced_original
-    if existing is not None:
+    if same:
         width = width if width is not None else existing["width"]
         height = height if height is not None else existing["height"]
         duration = duration if duration is not None else existing["duration"]
     resolution = parsed.get("resolution") or (f"{width}x{height}" if width and height else "") or (existing["resolution"] if existing is not None else "")
     author = infer_author_from_path(root, path) or manifest.get("canonical_actor", "") or parsed.get("author", "")
+    manual = existing["manual_author"] if existing else None
+    if manual is not None:
+        author = manual
+    state = parsed["risk_state"]
+    if (rel_path.startswith("_REVIEW/NeedsManualCheck/") or "needs_age_review" in manifest.get("flags", "")
+            or "needs_age_review" in flags_for(original_name) or (existing and existing["risk_state"] == "review")):
+        state = "review"
+    if rel_path.startswith("_REVIEW/Deleted/") or (existing and existing["risk_state"] == "deleted"):
+        state = "deleted"
     source = infer_source_from_path(root, path)
     row = {
         "path": str(path),
@@ -371,7 +409,10 @@ def upsert_media(conn, root: Path, path: Path, media_type: str, manifest: dict, 
         "quality": parsed.get("quality", ""),
         "source": source,
         "normalized_path": rel_path,
-        "risk_state": parsed.get("risk_state", "normal"),
+        "risk_state": state,
+        "missing_since": None,
+        "mtime_ns": stat.st_mtime_ns,
+        "quick_hash": quick,
     }
     columns = list(row.keys())
     placeholders = ",".join("?" for _ in columns)
@@ -384,7 +425,7 @@ def upsert_media(conn, root: Path, path: Path, media_type: str, manifest: dict, 
     media_id = int(conn.execute("SELECT id FROM media_items WHERE path=?", (str(path),)).fetchone()["id"])
     conn.execute("DELETE FROM media_tags WHERE media_id=? AND source IN ('filename', 'path')", (media_id,))
     tag_rows = tags_for(path.name, rel_path, parsed)
-    if author:
+    if author and manual is None:
         tag_rows.append({"tag": author, "category": "author", "confidence": 1.0, "source": "path", "state": "confirmed"})
     for item in tag_rows:
         conn.execute(
@@ -404,11 +445,22 @@ CancelCheck = Callable[[], bool]
 def rebuild_metadata_index(root: Path | None = None, progress: ProgressCallback | None = None, cancel_check: CancelCheck | None = None) -> dict:
     init_db()
     root = root or output_root()
+    with connect() as conn:
+        previous = conn.execute("SELECT COUNT(*) FROM media_items WHERE root=? AND missing_since IS NULL", (str(root),)).fetchone()[0]
+    identity = check_library(root, previous)
     manifest_by_original, applied_by_new = manifest_maps(root)
     indexed = 0
     started = time.time()
     entries = list(iter_media_files(root))
     total = len(entries)
+    if previous and total < previous * 0.75:
+        raise RuntimeError("Scan count dropped by more than 25%; verify mount before reconciliation")
+    if previous:
+        day = time.strftime("%Y-%m-%d")
+        if get_settings().get("snapshot_day") != day:
+            from .db import save_settings
+            snapshot(day)
+            save_settings({"snapshot_day": day})
     if progress:
         progress("index-metadata", 0, total, "")
     seen_paths: set[str] = set()
@@ -438,20 +490,20 @@ def rebuild_metadata_index(root: Path | None = None, progress: ProgressCallback 
         if progress:
             progress("index-metadata", indexed, total, last_rel_path)
     with connect() as conn:
+        if check_library(root, previous) != identity:
+            raise RuntimeError("Library changed during scan")
         if seen_paths:
             conn.execute("CREATE TEMP TABLE IF NOT EXISTS scan_seen_paths (path TEXT PRIMARY KEY)")
             conn.execute("DELETE FROM scan_seen_paths")
             conn.executemany("INSERT OR IGNORE INTO scan_seen_paths(path) VALUES (?)", ((path,) for path in seen_paths))
             conn.execute(
                 """
-                DELETE FROM media_items
+                UPDATE media_items SET missing_since=COALESCE(missing_since,CURRENT_TIMESTAMP)
                 WHERE root=?
                   AND NOT EXISTS (SELECT 1 FROM scan_seen_paths seen WHERE seen.path=media_items.path)
                 """,
                 (str(root),),
             )
-        else:
-            conn.execute("DELETE FROM media_items WHERE root=?", (str(root),))
         conn.execute("INSERT INTO media_operations (operation, detail) VALUES (?, ?)", ("rebuild_metadata_index", f"indexed={indexed} root={root}"))
     vision = import_vision_outputs(root, progress=progress, cancel_check=cancel_check)
     if vision.get("cancelled"):
@@ -583,7 +635,7 @@ def backfill_media_hashes(
     sql = """
         SELECT id, path, sha256, hash8
         FROM media_items
-        WHERE root=? AND (sha256='' OR hash8='')
+        WHERE root=? AND missing_since IS NULL AND risk_state='normal' AND (sha256='' OR hash8='')
         ORDER BY id
     """
     params: list[object] = [str(root)]
@@ -627,7 +679,7 @@ def backfill_media_metadata(
     init_db()
     root = root or output_root()
     params: list[object] = [str(root)]
-    where = "root=?"
+    where = "root=? AND missing_since IS NULL AND risk_state='normal'"
     if only_missing:
         where += """
             AND (
@@ -1126,7 +1178,7 @@ def import_vision_outputs(root: Path | None = None, progress: ProgressCallback |
     desired_face_tags: set[tuple[int, str]] = set()
     timeline_segments = 0
     with connect() as conn:
-        media_rows = conn.execute("SELECT id, path, relative_path, media_type FROM media_items WHERE root=?", (str(root),)).fetchall()
+        media_rows = conn.execute("SELECT id, path, relative_path, media_type FROM media_items WHERE root=? AND missing_since IS NULL AND risk_state='normal'", (str(root),)).fetchall()
     media_by_path: dict[str, dict] = {}
     for row in media_rows:
         item = {"id": int(row["id"]), "media_type": row["media_type"]}
@@ -1612,7 +1664,7 @@ def set_manual_author(media_id: int, author: str) -> dict:
         media = conn.execute("SELECT id, author FROM media_items WHERE id=?", (media_id,)).fetchone()
         if media is None:
             raise KeyError("media not found")
-        conn.execute("UPDATE media_items SET author=?, updated_at=CURRENT_TIMESTAMP WHERE id=?", (author, media_id))
+        conn.execute("UPDATE media_items SET author=?, manual_author=?, updated_at=CURRENT_TIMESTAMP WHERE id=?", (author, author, media_id))
         conn.execute("UPDATE media_tags SET state='rejected' WHERE media_id=? AND category='author'", (media_id,))
         if author:
             conn.execute(
@@ -1692,7 +1744,7 @@ def media_query(
     randomize: bool = False,
     random_seed: int = 0,
 ) -> dict:
-    clauses = []
+    clauses = ["m.missing_since IS NULL", "m.risk_state!='deleted'"]
     params: list[object] = []
     if not include_risk:
         clauses.append("m.risk_state='normal'")
@@ -2671,7 +2723,7 @@ def rebuild_semantic_index(
             return {"ok": False, "cancelled": True, "processed": 0, "text": 0, "visual": 0, "clip": int(clip_import.get("imported") or 0), "mode": mode, "root": str(root)}
         clip_count = int(clip_import.get("imported") or 0)
     with connect() as conn:
-        rows = [dict(row) for row in conn.execute("SELECT * FROM media_items WHERE root=? ORDER BY id", (str(root),)).fetchall()]
+        rows = [dict(row) for row in conn.execute("SELECT * FROM media_items WHERE root=? AND missing_since IS NULL AND risk_state='normal' ORDER BY id", (str(root),)).fetchall()]
         if limit:
             rows = rows[:limit]
         total = len(rows)
@@ -2824,7 +2876,7 @@ def semantic_media_search(
     bge_query_vector = bge_text_vector(query)
     clip_query_vector, clip_query_model = openclip_text_vector(query)
     rows_out = []
-    clauses = ["m.risk_state='normal'"]
+    clauses = ["m.missing_since IS NULL", "m.risk_state='normal'"]
     params: list[object] = []
     if media_type in {"photo", "video"}:
         clauses.append("m.media_type=?")
@@ -3114,7 +3166,7 @@ def media_for_author(author: str, media_type: str = "all", limit: int = 80, offs
     author = author.strip()
     if not author:
         return {"total": 0, "limit": limit, "offset": offset, "items": []}
-    clauses = ["m.risk_state='normal'"]
+    clauses = ["m.missing_since IS NULL", "m.risk_state='normal'"]
     params: list[object] = []
     if media_type in {"photo", "video"}:
         clauses.append("m.media_type=?")
@@ -4016,7 +4068,7 @@ def transcription_candidates(root: Path, limit: int | None = None) -> list:
         FROM media_items m
         LEFT JOIN media_transcripts tr ON tr.media_id=m.id
         LEFT JOIN media_transcription_state ts ON ts.media_id=m.id
-        WHERE m.media_type='video' AND m.root=?
+        WHERE m.media_type='video' AND m.root=? AND m.missing_since IS NULL AND m.risk_state='normal'
         ORDER BY m.mtime DESC
     """
     with connect() as conn:
@@ -4391,7 +4443,7 @@ def rebuild_similarity_index(root: Path | None = None) -> dict:
     video_fingerprints: defaultdict[str, list[dict]] = defaultdict(list)
     with connect() as conn:
         rows = [dict(row) for row in conn.execute(
-            "SELECT id, path, relative_path, media_type, size_bytes, sha256, hash8 FROM media_items WHERE root=?",
+            "SELECT id, path, relative_path, media_type, size_bytes, sha256, hash8 FROM media_items WHERE root=? AND missing_since IS NULL AND risk_state='normal'",
             (str(root),),
         ).fetchall()]
         conn.execute(
@@ -4403,7 +4455,9 @@ def rebuild_similarity_index(root: Path | None = None) -> dict:
             path = Path(row["path"])
             if not path.exists():
                 continue
-            exact_sig = row.get("sha256") or (quick_file_hash(path) if enable_quick_hash else "")
+            exact_sig = row.get("sha256")
+            if not exact_sig and enable_quick_hash:
+                exact_sig = sha256_file(path)
             if exact_sig:
                 exact[f"{row['size_bytes']}:{exact_sig}"].append(row)
             if enable_perceptual and row["media_type"] == "photo":

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Iterable, Mapping
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 TABLE_COLUMN_MIGRATIONS: dict[str, Mapping[str, str]] = {
@@ -24,6 +24,10 @@ TABLE_COLUMN_MIGRATIONS: dict[str, Mapping[str, str]] = {
         "finished_at": "TEXT",
     },
     "media_items": {
+        "quick_hash": "TEXT NOT NULL DEFAULT ''",
+        "missing_since": "TEXT",
+        "manual_author": "TEXT",
+        "mtime_ns": "INTEGER",
         "root": "TEXT NOT NULL DEFAULT ''",
         "relative_path": "TEXT NOT NULL DEFAULT ''",
         "original_name": "TEXT NOT NULL DEFAULT ''",
@@ -208,6 +212,21 @@ def migrate_schema(conn: sqlite3.Connection, *, record_version: bool = True) -> 
     for table, columns in TABLE_COLUMN_MIGRATIONS.items():
         _ensure_columns(conn, table, columns)
     if record_version:
+        old = conn.execute("SELECT version FROM schema_version WHERE id=1").fetchone()
+        if not old or old[0] < 6:
+            # Legacy sha256 may contain a sampling digest. Recompute before trusting it.
+            conn.execute("UPDATE media_items SET quick_hash=sha256, sha256='' WHERE sha256!=''")
+            conn.execute("""UPDATE media_items SET manual_author=(
+                SELECT CASE WHEN detail='(clear)' THEN '' ELSE detail END
+                FROM media_operations WHERE media_id=media_items.id AND operation='manual_author'
+                ORDER BY id DESC LIMIT 1) WHERE id IN
+                (SELECT media_id FROM media_operations WHERE operation='manual_author')""")
+            conn.execute("DELETE FROM similarity_groups WHERE kind='exact'")
+            conn.execute("""UPDATE media_items SET risk_state='deleted'
+                WHERE relative_path LIKE '_REVIEW/Deleted/%' OR id IN
+                (SELECT media_id FROM media_tags WHERE tag='Deleted' AND source='manual' AND state='confirmed')""")
+            conn.execute("""UPDATE media_items SET risk_state='review'
+                WHERE relative_path LIKE '_REVIEW/NeedsManualCheck/%' AND risk_state='normal'""")
         conn.execute(
             """
             INSERT INTO schema_version (id, version, updated_at)
@@ -218,8 +237,24 @@ def migrate_schema(conn: sqlite3.Connection, *, record_version: bool = True) -> 
         )
 
 
+def snapshot(reason: str) -> None:
+    from scripts.sqlite_backup import create_backup
+    from uuid import uuid4
+    source = db_path()
+    target = source.parent / "backups" / f"{source.stem}-{reason}-{uuid4().hex}.sqlite3"
+    create_backup(source, target)
+
+
 def init_db() -> None:
     with connect() as conn:
+        if _table_exists(conn, "schema_version"):
+            version = conn.execute("SELECT version FROM schema_version WHERE id=1").fetchone()
+            if version and version[0] > SCHEMA_VERSION:
+                raise RuntimeError("Database is newer than this application")
+            if version and version[0] == SCHEMA_VERSION:
+                return
+        if _table_exists(conn, "media_items"):
+            snapshot(f"before-v{SCHEMA_VERSION}")
         # Older installations may be missing columns referenced by indexes below.
         # Run the additive pass before and after table creation so both old and new
         # databases converge on the same schema safely.

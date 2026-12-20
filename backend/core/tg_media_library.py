@@ -591,8 +591,7 @@ def ensure_dirs(config: Config) -> None:
     for directory in [
         config.manifests,
         config.review / "UnknownActor",
-        config.review / "NeedsManualCheck",
-        config.review / "Duplicates",
+
         config.library_root / "Actors",
         config.library_root / "Mixed",
     ]:
@@ -684,14 +683,14 @@ def planned_path(config: Config, row: dict[str, str], used_paths: Counter) -> st
     if kind not in {"video", "photo"}:
         base_dir = config.review / "NeedsManualCheck"
         prefix = "FILE"
-    elif "duplicate_candidate" in flags:
-        base_dir = config.review / "Duplicates" / kind.capitalize()
-        prefix = "VID" if kind == "video" else "IMG"
     elif "needs_age_review" in flags:
         base_dir = config.review / "NeedsManualCheck" / "AgeReview" / kind.capitalize()
         prefix = "VID" if kind == "video" else "IMG"
     elif "media_probe_error" in flags:
         base_dir = config.review / "NeedsManualCheck" / kind.capitalize()
+        prefix = "VID" if kind == "video" else "IMG"
+    elif "duplicate_candidate" in flags:
+        base_dir = config.review / "Duplicates" / kind.capitalize()
         prefix = "VID" if kind == "video" else "IMG"
     elif not row["canonical_actor"]:
         category = keyword_category(row["original_name"])
@@ -914,6 +913,8 @@ def apply_plan(config: Config, limit: int | None, include_review: bool) -> None:
             dst = config.library_root / row["planned_path"]
             dst.parent.mkdir(parents=True, exist_ok=True)
             before = partial_hash(src)
+            if before.startswith("ERR_") or before != row["hash"] or src.stat().st_size != int(row["size_bytes"]):
+                raise ValueError("Source changed since scan; regenerate move plan")
             shutil.move(str(src), str(dst))
             after = partial_hash(dst)
             if before == after == row["hash"]:
@@ -955,6 +956,8 @@ def rollback(config: Config, limit: int | None) -> None:
         dst = config.root / row["original_path"]
         if not src.exists() or dst.exists():
             continue
+        if not row.get("hash_after") or partial_hash(src) != row["hash_after"]:
+            raise ValueError("Rollback source changed")
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(src), str(dst))
         moved += 1
@@ -1032,7 +1035,7 @@ def original_text_index(config: Config) -> dict[str, str]:
 def classify_keywords(config: Config) -> None:
     index = original_text_index(config)
     moved = Counter()
-    roots = [config.review / "UnknownActor", config.review / "NeedsManualCheck"]
+    roots = [config.review / "UnknownActor"]
     for source_root in roots:
         if not source_root.exists():
             continue
@@ -1120,8 +1123,7 @@ def all_organized_media_files(config: Config):
         config.library_root / "Actors",
         config.review / "Keywords",
         config.review / "UnknownActor",
-        config.review / "NeedsManualCheck",
-        config.review / "Duplicates",
+
         config.review / "Faces",
     ]
     for root in roots:
@@ -2152,7 +2154,7 @@ def write_face_move_plan(config: Config, apply: bool) -> None:
     moved = 0
     for media, (group, _size) in sorted(seen_media.items()):
         src = config.library_root / media
-        if not src.exists():
+        if not src.exists() or any(part in {"Deleted", "NeedsManualCheck", "Duplicates"} for part in Path(media).parts):
             continue
         actor = aliases.get(group, "")
         kind = "Videos" if src.suffix.lower() in VIDEO_EXT else "Photos"
@@ -2698,7 +2700,7 @@ def apply_vision_labels(config: Config, min_score: float, apply: bool) -> None:
         if not category or score < min_score:
             continue
         src = config.library_root / row.get("media_path", "")
-        if not src.exists() or not (config.review / "UnknownActor") in src.parents and not (config.review / "NeedsManualCheck") in src.parents:
+        if not src.exists() or (config.review / "UnknownActor") not in src.parents:
             continue
         kind = "Videos" if src.suffix.lower() in VIDEO_EXT else "Photos"
         dest = unique_destination(config.review / "Keywords" / category / kind / src.name)

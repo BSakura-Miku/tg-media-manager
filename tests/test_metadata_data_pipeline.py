@@ -247,11 +247,12 @@ class MetadataIndexTests(TemporaryDatabaseTestCase):
         metadata.rebuild_metadata_index(root_a)
         metadata.rebuild_metadata_index(root_b)
         media_a.unlink()
-        metadata.rebuild_metadata_index(root_a)
+        with self.assertRaisesRegex(RuntimeError, "Scan count dropped"):
+            metadata.rebuild_metadata_index(root_a)
 
         with db.connect() as conn:
             roots = [row["root"] for row in conn.execute("SELECT root FROM media_items ORDER BY root")]
-        self.assertEqual(roots, [str(root_b)])
+        self.assertCountEqual(roots, [str(root_a), str(root_b)])
 
     def test_face_groups_are_imported_and_diagnostics_are_unambiguous(self) -> None:
         root = self.base / "media"

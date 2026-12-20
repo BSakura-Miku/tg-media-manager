@@ -1,0 +1,97 @@
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from backend.app import db, jobs, metadata as media
+from backend.core import tg_media_library as core
+
+
+class LibraryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve() / "library"
+        self.root.mkdir()
+        self.env = patch.dict(os.environ, {
+            "APP_DB": str(self.root.parent / "test.sqlite3"),
+            "MEDIA_ROOT": str(self.root), "MEDIA_OUTPUT_ROOT": str(self.root),
+            "JOB_CANCEL_DIR": str(self.root.parent / "cancel"),
+        })
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        db.init_db()
+        self.path = self.root / "one.mp4"
+        self.path.write_bytes(b"one")
+
+    def index(self):
+        return media.rebuild_metadata_index(self.root)
+
+    def items(self):
+        with db.connect() as conn:
+            return [dict(row) for row in conn.execute("SELECT * FROM media_items ORDER BY id")]
+
+    def test_unavailable_or_replaced_mount(self):
+        self.index()
+        before = self.items()
+        self.root.rename(self.root.with_name("offline"))
+        with self.assertRaises(OSError):
+            self.index()
+        self.root.mkdir()
+        with self.assertRaises(OSError):
+            self.index()
+        self.assertEqual(before, self.items())
+
+    def test_missing_reappears_with_favorite_and_author(self):
+        for i in range(4):
+            (self.root / f"{i}.jpg").write_bytes(bytes([i]))
+        self.index()
+        item = next(i for i in self.items() if i["filename"] == self.path.name)
+        media.set_manual_author(item["id"], "Manual")
+        media.set_media_favorite(item["id"], True)
+        self.path.unlink()
+        self.index()
+        self.assertEqual(media.media_query()["total"], 4)
+        self.path.write_bytes(b"one")
+        self.index()
+        result = media.media_query(favorite="yes")["items"]
+        self.assertTrue(any(i["id"] == item["id"] and i["author"] == "Manual" and i["favorite"] for i in result))
+        self.assertTrue(list((self.root.parent / "backups").glob("*.manifest.json")))
+
+    def test_deleted_and_review_never_resurface(self):
+        self.index()
+        media.soft_delete_media(self.items()[0]["id"])
+        review = self.root / "_REVIEW/NeedsManualCheck/AgeReview/test.mp4"
+        review.parent.mkdir(parents=True)
+        review.write_bytes(b"review")
+        self.index()
+        self.assertEqual(media.media_query()["total"], 0)
+        self.assertEqual(media.transcription_candidates(self.root), [])
+        self.assertCountEqual([i["risk_state"] for i in self.items()], ["deleted", "review"])
+
+    def test_sampling_is_not_proof_of_identity(self):
+        sample = b"a" * core.HASH_CHUNK
+        other = self.root / "other.mp4"
+        for i, path in enumerate([self.path, other]):
+            path.write_bytes(sample + bytes([i]) + sample)
+            quick = core.partial_hash(path)
+            with db.connect() as conn:
+                media.upsert_media(conn, self.root, path, "video", {"hash": quick}, {})
+        self.assertEqual(len({i["quick_hash"] for i in self.items()}), 1)
+        self.assertEqual(media.backfill_media_hashes(self.root)["updated"], 2)
+        self.assertEqual(media.rebuild_similarity_index(self.root)["groups"], 0)
+
+    def test_stale_plan_never_moves(self):
+        cfg = core.Config(self.root)
+        cfg.manifests.mkdir()
+        (cfg.manifests / "move_plan.csv").write_text(
+            "action,original_path,planned_path,hash,size_bytes\nmove,one.mp4,new.mp4,stale,3\n")
+        with self.assertRaisesRegex(ValueError, "Source changed"):
+            core.apply_plan(cfg, None, False)
+        self.assertTrue(self.path.is_file())
+
+    def test_workflow_orders(self):
+        steps = jobs.ALLOWED_COMMANDS["workflow-full-library"]
+        self.assertLess(steps.index(["__metadata_backfill__"]), steps.index(["__similarity_index__"]))
+        self.assertLess(steps.index(["__metadata_index__"]), steps.index(["__transcribe__"]))
