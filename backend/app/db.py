@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Iterable, Mapping
 
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 
 TABLE_COLUMN_MIGRATIONS: dict[str, Mapping[str, str]] = {
@@ -28,6 +28,7 @@ TABLE_COLUMN_MIGRATIONS: dict[str, Mapping[str, str]] = {
         "missing_since": "TEXT",
         "manual_author": "TEXT",
         "mtime_ns": "INTEGER",
+        "index_signature": "TEXT NOT NULL DEFAULT ''",
         "root": "TEXT NOT NULL DEFAULT ''",
         "relative_path": "TEXT NOT NULL DEFAULT ''",
         "original_name": "TEXT NOT NULL DEFAULT ''",
@@ -511,6 +512,8 @@ def init_db() -> None:
             """
         )
         migrate_schema(conn)
+        conn.execute("""CREATE INDEX IF NOT EXISTS idx_media_page ON media_items
+                     (root, risk_state, mtime DESC, id DESC) WHERE missing_since IS NULL""")
 
 
 def rows_to_dicts(rows: Iterable[sqlite3.Row]) -> list[dict]:

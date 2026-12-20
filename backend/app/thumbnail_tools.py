@@ -127,9 +127,9 @@ def thumbnail_health_summary(root: Path | None = None, sample_limit: int = 300) 
     root = root or output_root()
     init_db()
     with connect() as conn:
-        total = int(conn.execute("SELECT COUNT(*) FROM media_items WHERE root=?", (str(root),)).fetchone()[0] or 0)
+        total = int(conn.execute("SELECT COUNT(*) FROM media_items WHERE root=? AND missing_since IS NULL AND risk_state='normal'", (str(root),)).fetchone()[0] or 0)
         rows = conn.execute(
-            "SELECT id FROM media_items WHERE root=? ORDER BY id DESC LIMIT ?",
+            "SELECT id FROM media_items WHERE root=? AND missing_since IS NULL AND risk_state='normal' ORDER BY id DESC LIMIT ?",
             (str(root), int(max(1, sample_limit))),
         ).fetchall()
     cache_dir = root / "_MANIFESTS" / MEDIA_THUMB_CACHE
@@ -166,7 +166,7 @@ def repair_thumbnail_cache(
     sql = """
         SELECT id, path, relative_path, media_type
         FROM media_items
-        WHERE root=?
+        WHERE root=? AND missing_since IS NULL AND risk_state='normal'
         ORDER BY id
     """
     params: list[object] = [str(root)]

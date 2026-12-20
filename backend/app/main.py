@@ -1520,6 +1520,7 @@ def api_media(
     semantic: bool = Query(False),
     randomize: bool = Query(False),
     seed: int = Query(0, ge=0),
+    after_id: int = Query(0, ge=0, le=9223372036854775807),
     limit: int = Query(80, ge=1, le=200),
     offset: int = Query(0, ge=0),
 ) -> dict:
@@ -1569,6 +1570,7 @@ def api_media(
         include_risk=include_risk,
         randomize=randomize,
         random_seed=seed,
+        after_id=after_id if isinstance(after_id, int) else 0,
     )
 
 

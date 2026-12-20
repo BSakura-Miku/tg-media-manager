@@ -141,9 +141,9 @@ def indexed_media_counts() -> dict:
                 """
                 SELECT media_type, COUNT(*) AS count
                 FROM media_items
-                WHERE risk_state='normal'
+                WHERE risk_state='normal' AND missing_since IS NULL AND root=?
                 GROUP BY media_type
-                """
+                """, (str(output_root()),)
             ).fetchall()
         counts = {str(row["media_type"] or "other"): int(row["count"] or 0) for row in rows}
         return {
@@ -168,9 +168,9 @@ def indexed_media_storage() -> dict:
                 """
                 SELECT media_type, COUNT(*) AS count, COALESCE(SUM(size_bytes), 0) AS bytes
                 FROM media_items
-                WHERE risk_state='normal'
+                WHERE risk_state='normal' AND missing_since IS NULL AND root=?
                 GROUP BY media_type
-                """
+                """, (str(output_root()),)
             ).fetchall()
         out = {key: dict(value) for key, value in empty.items()}
         for row in rows:

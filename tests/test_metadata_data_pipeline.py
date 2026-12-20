@@ -98,7 +98,8 @@ class SemanticBackendTests(TemporaryDatabaseTestCase):
             metadata, "bge_text_vector", return_value=[]
         ), patch.object(metadata, "openclip_text_vector", return_value=([], "")):
             understood = metadata.understand_search_query("白丝学生口交")
-            result = metadata.semantic_media_search(
+            with patch.object(metadata,"output_root",return_value=root):
+                result = metadata.semantic_media_search(
                 understood["parsed"]["semantic_query"], intent=understood["intent"], limit=10
             )
         self.assertFalse(result.get("relaxed_must"))
@@ -413,7 +414,8 @@ class MetadataIndexTests(TemporaryDatabaseTestCase):
             "openclip_text_vector",
             return_value=([1.0, 0.0], "openclip:ViT-L-14:laion2b_s32b_b82k"),
         ):
-            result = metadata.semantic_media_search("室外", limit=10)
+            with patch.object(metadata,"output_root",return_value=root):
+                result = metadata.semantic_media_search("室外", limit=10)
         self.assertTrue(result["semantic"])
         self.assertEqual(result["items"][0]["id"], media_id)
         self.assertGreater(result["items"][0]["semantic_score"], 1.0)

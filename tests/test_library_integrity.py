@@ -154,3 +154,29 @@ class LibraryTests(unittest.TestCase):
         with core.operations.writer(self.root):
             with self.assertRaises(RuntimeError):
                 self.index()
+
+    def test_incremental_scan_and_constant_source_reads(self):
+        for i in range(35):
+            (self.root / f"{i}.jpg").write_bytes(b"abc")
+        self.index()
+        with patch.object(media, "read_csv", wraps=media.read_csv) as reads:
+            result = self.index()
+        self.assertEqual(result["unchanged"], 36)
+        self.assertEqual(sum(c.args[0].name=="manifest_all.csv" for c in reads.call_args_list), 1)
+        self.path.write_bytes(b"changed")
+        self.assertEqual(self.index()["changed"], 1)
+
+    def test_seeded_cursor_and_library_boundary(self):
+        for i in range(20):
+            (self.root / f"{i}.jpg").write_bytes(bytes([i]))
+        self.index()
+        other = self.root.parent / "other"
+        other.mkdir()
+        (other / "outside.jpg").write_bytes(b"xyz")
+        media.rebuild_metadata_index(other)
+        def page(**kw):
+            return [i["id"] for i in media.media_query(randomize=True, random_seed=75, **kw)["items"]]
+        all_ids = page()
+        self.assertEqual(len(all_ids), 21)
+        self.assertEqual(page(limit=7,after_id=all_ids[6]), all_ids[7:14])
+        self.assertEqual(page(limit=7,offset=7), all_ids[7:14])

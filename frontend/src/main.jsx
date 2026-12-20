@@ -1986,6 +1986,7 @@ function App() {
       semantic: filters.semantic ? 'true' : '',
       randomize: params.randomize ? 'true' : '',
       seed: String(params.seed || 0),
+      after_id: params.append ? randomResults.items?.at(-1)?.id : undefined,
       limit: String(params.limit || MEDIA_PAGE_SIZE),
       offset: String(params.offset || 0),
     });
@@ -2021,6 +2022,7 @@ function App() {
       resolution: params.resolution || '',
       randomize: 'true',
       seed: String(params.seed || 0),
+      after_id: params.append ? randomResults.items?.at(-1)?.id : undefined,
       limit: String(params.limit || MEDIA_PAGE_SIZE),
       offset: String(params.offset || 0),
     });
@@ -3546,6 +3548,36 @@ function SimilarityCard({ group }) {
   );
 }
 
+function VirtualColumn({ items, children }) {
+  const blocks = [];
+  for (let offset = 0; offset < items.length; offset += 12) {
+    blocks.push(<CardBlock key={items[offset].id} items={items.slice(offset, offset + 12)} initial={offset === 0}>
+      {children}
+    </CardBlock>);
+  }
+  return <div className="mediaMasonryColumn">{blocks}</div>;
+}
+
+function CardBlock({ items, initial, children }) {
+  const ref = useRef(null);
+  const [visible, setVisible] = useState(initial || typeof IntersectionObserver === 'undefined');
+  const [height, setHeight] = useState(0);
+  useLayoutEffect(() => {
+    if (typeof IntersectionObserver === 'undefined') return;
+    const node = ref.current;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting && node.contains(document.activeElement)) return;
+      if (!entry.isIntersecting && node.childElementCount) setHeight(node.getBoundingClientRect().height);
+      setVisible(entry.isIntersecting);
+    }, { rootMargin: '1400px 0px' });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [items.length]);
+  return <div ref={ref} className="mediaMasonryColumn" style={visible ? undefined : { height: height || items.length * 280 }}>
+    {visible && items.map(children)}
+  </div>;
+}
+
 function MediaGrid({ items, mediaZoom, onDeleted, onPatched, t }) {
   const [selected, setSelected] = useState(null);
   const [detail, setDetail] = useState(null);
@@ -3616,8 +3648,8 @@ function MediaGrid({ items, mediaZoom, onDeleted, onPatched, t }) {
     <>
       <div ref={gridRef} className="mediaGrid" style={{ '--media-card-width': `${Number(mediaZoom || 280)}px`, '--media-columns': columnCount }}>
         {columns.map((column, columnIndex) => (
-          <div className="mediaMasonryColumn" key={`media-column-${columnIndex}`}>
-            {column.map(item => (
+          <VirtualColumn items={column} key={columnIndex}>
+            {item => (
               <button className="mediaCard" key={item.id} data-media-id={item.id} aria-label={`${item.media_type || 'media'} ${item.filename || item.id}`} onClick={() => open(item)}>
                 <MediaThumbImage item={item} priority={priorityIds.has(item.id)} />
                 <div className="mediaMeta">
@@ -3636,8 +3668,8 @@ function MediaGrid({ items, mediaZoom, onDeleted, onPatched, t }) {
                   </div>
                 </div>
               </button>
-            ))}
-          </div>
+            )}
+          </VirtualColumn>
         ))}
       </div>
       {selected && <MediaViewer item={selected} detail={detail} loading={detailLoading} error={detailError} reload={reloadSelected} onDeleted={onDeleted} onPatched={onPatched} close={() => { requestRef.current += 1; setSelected(null); setDetail(null); setDetailError(''); }} t={t} />}

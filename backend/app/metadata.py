@@ -189,19 +189,29 @@ def category_for_tag(tag: str) -> str:
     return "vision"
 
 
-def manifest_maps(root: Path) -> tuple[dict[str, dict], dict[str, dict]]:
-    manifests = root / "_MANIFESTS"
-    manifest = {}
-    for row in read_csv(manifests / "manifest_all.csv"):
-        original = row.get("original_path", "")
-        if original:
-            manifest[original] = row
-    applied = {}
-    for row in movement_rows(manifests):
-        new_path = row.get("new_path", "")
-        if new_path:
-            applied[new_path] = row
-    return manifest, applied
+class SourceIndex:
+    """One immutable lookup set per scan. Do not guess when short hashes collide."""
+    def __init__(self, root):
+        manifests = root / "_MANIFESTS"
+        self.originals, self.moves, self.by_hash, self.moves_by_hash = {}, {}, {}, {}
+        for row in read_csv(manifests / "manifest_all.csv"):
+            if row.get("original_path"):
+                self.originals[row["original_path"]] = row
+            value = row.get("hash") or ""
+            for key in (value, value[:8], row.get("hash8")):
+                self.add_unique(self.by_hash, key, row)
+        for row in movement_rows(manifests):
+            self.moves.setdefault(row["new_path"], row)
+            for key in ((row.get("hash_before") or row.get("hash") or "")[:8],
+                        hash8_from_name(row["original_path"]), hash8_from_name(row["new_path"])):
+                self.add_unique(self.moves_by_hash, key, row)
+
+    @staticmethod
+    def add_unique(index, key, row):
+        if key:
+            key = key.lower()
+            if index.setdefault(key, row) != row:
+                index[key] = None
 
 
 def movement_rows(manifests: Path) -> list[dict]:
@@ -223,52 +233,29 @@ def movement_rows(manifests: Path) -> list[dict]:
     return rows
 
 
-def trace_original_source(root: Path, rel_path: str, hash_value: str = "", hash8: str = "", fallback_name: str = "") -> dict:
-    manifests = root / "_MANIFESTS"
-    hash8 = (hash8 or hash8_from_name(rel_path) or hash8_from_name(fallback_name)).lower()
-    transitions = {}
-    row_by_dest = {}
-    for row in movement_rows(manifests):
-        dst = row.get("new_path", "")
-        src = row.get("original_path", "")
-        if dst and src and dst not in transitions:
-            transitions[dst] = src
-            row_by_dest[dst] = row
-    current = rel_path
-    source_path = ""
-    source_name = fallback_name or Path(rel_path).name
-    source_kind = "index"
+def trace_original_source(root: Path, rel_path: str, hash_value: str = "", hash8: str = "",
+                          fallback_name: str = "", index=None) -> dict:
+    index = index or SourceIndex(root)
+    short = (hash8 or hash8_from_name(rel_path) or hash8_from_name(fallback_name)).lower()
+    path = rel_path
+    source = ""
+    kind = "index"
     visited = set()
     for _ in range(16):
-        if not current or current in visited or current not in transitions:
+        row = index.moves.get(path) or (index.moves_by_hash.get(short) if not visited else None)
+        if not row or path in visited:
             break
-        visited.add(current)
-        source_path = transitions[current]
-        source_name = Path(source_path).name or source_name
-        source_kind = str(row_by_dest.get(current, {}).get("source_file") or "move_chain")
-        current = source_path
-    if not source_path and hash8:
-        for row in movement_rows(manifests):
-            before = (row.get("hash_before") or row.get("hash") or "").lower()
-            if before.startswith(hash8) or hash8_from_name(row.get("new_path", "")) == hash8 or hash8_from_name(row.get("original_path", "")) == hash8:
-                source_path = row.get("original_path", "") or source_path
-                source_name = Path(source_path).name or source_name
-                source_kind = str(row.get("source_file") or "hash8_move_match")
-                current = source_path
-                break
-    for manifest in read_csv(manifests / "manifest_all.csv"):
-        original_path = manifest.get("original_path", "")
-        manifest_hash = (manifest.get("hash") or "").lower()
-        manifest_hash8 = (manifest.get("hash8") or "").lower()
-        if (current and original_path == current) or (source_path and original_path == source_path) or (hash_value and manifest.get("hash") == hash_value) or (hash8 and (manifest_hash8 == hash8 or manifest_hash.startswith(hash8))):
-            source_path = original_path or source_path
-            source_name = manifest.get("original_name") or Path(source_path).name or source_name
-            source_kind = "manifest_all"
-            break
+        visited.add(path)
+        source = path = row["original_path"]
+        kind = row.get("source_file", "move_chain")
+    manifest = index.originals.get(path) or index.by_hash.get(hash_value) or index.by_hash.get(short)
+    if manifest:
+        kind = "manifest_all"
+        source = manifest.get("original_path") or source
     return {
-        "display_original_name": source_name,
-        "source_original_path": source_path,
-        "original_name_source": source_kind,
+        "display_original_name": (manifest or {}).get("original_name") or Path(source).name or fallback_name or Path(rel_path).name,
+        "source_original_path": source,
+        "original_name_source": kind,
     }
 
 
@@ -339,7 +326,7 @@ def looks_like_normalized_media_name(value: str) -> bool:
     return bool(NORMALIZED_MEDIA_NAME_RE.match(Path(value or "").name))
 
 
-def upsert_media(conn, root: Path, path: Path, media_type: str, manifest: dict, applied: dict) -> int:
+def upsert_media(conn, root: Path, path: Path, media_type: str, manifest: dict, applied: dict, index=None, signature="") -> int:
     stat = path.stat()
     rel_path = safe_relative(root, path)
     parsed = parse_filename(path.name, path)
@@ -355,7 +342,7 @@ def upsert_media(conn, root: Path, path: Path, media_type: str, manifest: dict, 
     sha256 = existing["sha256"] if same else ""
     quick = manifest.get("hash") or (existing["quick_hash"] if same else "")
     hash8 = manifest.get("hash8") or (existing["hash8"] if same else "") or quick[:8] or sha256[:8]
-    original_trace = trace_original_source(root, rel_path, sha256, hash8, path.name)
+    original_trace = trace_original_source(root, rel_path, sha256, hash8, path.name, index)
     traced_original = (
         original_trace.get("display_original_name")
         or manifest.get("original_name")
@@ -414,6 +401,7 @@ def upsert_media(conn, root: Path, path: Path, media_type: str, manifest: dict, 
         "missing_since": None,
         "mtime_ns": stat.st_mtime_ns,
         "quick_hash": quick,
+        "index_signature": signature,
     }
     columns = list(row.keys())
     placeholders = ",".join("?" for _ in columns)
@@ -487,7 +475,7 @@ def _rebuild(root, progress, cancel_check):
     with connect() as conn:
         previous = conn.execute("SELECT COUNT(*) FROM media_items WHERE root=? AND missing_since IS NULL", (str(root),)).fetchone()[0]
     identity = check_library(root, previous)
-    manifest_by_original, applied_by_new = manifest_maps(root)
+    sources = SourceIndex(root)
     indexed = 0
     started = time.time()
     entries = list(iter_media_files(root))
@@ -501,6 +489,10 @@ def _rebuild(root, progress, cancel_check):
             snapshot(day)
             save_settings({"snapshot_day": day})
     reconcile_renames(root, entries)
+    with connect() as conn:
+        signatures = dict(conn.execute("""SELECT path,index_signature FROM media_items
+            WHERE root=? AND missing_since IS NULL""", (str(root),)))
+    changed = 0
     if progress:
         progress("index-metadata", 0, total, "")
     seen_paths: set[str] = set()
@@ -521,9 +513,14 @@ def _rebuild(root, progress, cancel_check):
         with connect() as conn:
             for path, media_type in batch:
                 rel_path = safe_relative(root, path)
-                applied = applied_by_new.get(rel_path, {})
-                manifest = manifest_by_original.get(applied.get("original_path", ""), {})
-                upsert_media(conn, root, path, media_type, manifest, applied)
+                applied = sources.moves.get(rel_path, {})
+                manifest = sources.originals.get(applied.get("original_path", rel_path), {})
+                stat = path.stat()
+                fingerprint = (rel_path, stat.st_size, stat.st_mtime_ns, manifest, applied)
+                signature = hashlib.sha256(repr(fingerprint).encode()).hexdigest()
+                if signatures.get(str(path)) != signature:
+                    upsert_media(conn, root, path, media_type, manifest, applied, sources, signature)
+                    changed += 1
                 seen_paths.add(str(path))
                 indexed += 1
                 last_rel_path = rel_path
@@ -557,7 +554,7 @@ def _rebuild(root, progress, cancel_check):
         }
     if progress:
         progress("index-metadata", total, total, "")
-    return {"indexed": indexed, "total": total, "vision": vision, "root": str(root), "elapsed_seconds": round(time.time() - started, 3)}
+    return {"indexed": indexed, "changed": changed, "unchanged": total - changed, "total": total, "vision": vision, "root": str(root), "elapsed_seconds": round(time.time() - started, 3)}
 
 
 def parse_frame_rate(value: str) -> float | None:
@@ -1775,9 +1772,12 @@ def media_query(
     include_risk: bool = False,
     randomize: bool = False,
     random_seed: int = 0,
+    after_id: int = 0,
 ) -> dict:
     clauses = ["m.missing_since IS NULL", "m.risk_state!='deleted'"]
     params: list[object] = []
+    clauses.append("m.root=?")
+    params.append(str(output_root()))
     if not include_risk:
         clauses.append("m.risk_state='normal'")
     if media_type in {"photo", "video"}:
@@ -1820,13 +1820,23 @@ def media_query(
         seed = abs(int(random_seed or 0)) % 2147483647
         if seed == 0:
             seed = 1103515245
-        order = f"(((m.id * 1103515245) + {seed}) % 2147483647), m.id DESC"
+        shuffle = f"(((m.id * 1103515245) + {seed}) % 2147483647)"
+        order = f"{shuffle}, m.id DESC"
     else:
         order = "m.mtime DESC, m.id DESC"
     with connect() as conn:
         total = int(conn.execute(f"SELECT COUNT(*) AS c FROM media_items m {where}", params).fetchone()["c"])
+        if randomize and after_id:
+            rank = ((after_id * 1103515245) + seed) % 2147483647
+            where += f" AND ({shuffle}>? OR ({shuffle}=? AND m.id<?))"
+            params.extend([rank,rank,after_id])
+            offset = 0
         rows = conn.execute(
             f"""
+            WITH page AS MATERIALIZED (
+                SELECT m.id FROM media_items m {where}
+                ORDER BY {order} LIMIT ? OFFSET ?
+            )
             SELECT
                 m.*,
                 GROUP_CONCAT(t.tag, ',') AS tags,
@@ -1837,12 +1847,10 @@ def media_query(
                       AND ft.tag='Favorite'
                       AND ft.state != 'rejected'
                 ) THEN 1 ELSE 0 END AS favorite
-            FROM media_items m
+            FROM page JOIN media_items m ON m.id=page.id
             LEFT JOIN media_tags t ON t.media_id=m.id AND t.state != 'rejected'
-            {where}
             GROUP BY m.id
             ORDER BY {order}
-            LIMIT ? OFFSET ?
             """,
             [*params, limit, offset],
         ).fetchall()
@@ -2908,8 +2916,8 @@ def semantic_media_search(
     bge_query_vector = bge_text_vector(query)
     clip_query_vector, clip_query_model = openclip_text_vector(query)
     rows_out = []
-    clauses = ["m.missing_since IS NULL", "m.risk_state='normal'"]
-    params: list[object] = []
+    clauses = ["m.missing_since IS NULL", "m.risk_state='normal'", "m.root=?"]
+    params: list[object] = [str(output_root())]
     if media_type in {"photo", "video"}:
         clauses.append("m.media_type=?")
         params.append(media_type)
@@ -3061,10 +3069,10 @@ def similar_media(media_id: int, limit: int = 40) -> dict:
                 FROM media_embeddings e
                 JOIN media_items m ON m.id=e.media_id
                 LEFT JOIN media_tags t ON t.media_id=m.id AND t.state != 'rejected'
-                WHERE e.kind=? AND e.model=? AND e.media_id != ? AND m.risk_state='normal'
+                WHERE e.kind=? AND e.model=? AND e.media_id != ? AND m.risk_state='normal' AND m.missing_since IS NULL AND m.root=?
                 GROUP BY e.media_id, e.kind, e.model
                 """,
-                (base_row["kind"], base_row["model"], media_id),
+                (base_row["kind"], base_row["model"], media_id,str(output_root())),
             ).fetchall()
             weight = 1.0 if base_row["kind"] == "image" else 0.75
             for row in rows:
@@ -3198,8 +3206,8 @@ def media_for_author(author: str, media_type: str = "all", limit: int = 80, offs
     author = author.strip()
     if not author:
         return {"total": 0, "limit": limit, "offset": offset, "items": []}
-    clauses = ["m.missing_since IS NULL", "m.risk_state='normal'"]
-    params: list[object] = []
+    clauses = ["m.missing_since IS NULL", "m.risk_state='normal'", "m.root=?"]
+    params: list[object] = [str(output_root())]
     if media_type in {"photo", "video"}:
         clauses.append("m.media_type=?")
         params.append(media_type)
