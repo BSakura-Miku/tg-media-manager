@@ -22,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .db import connect, get_settings, init_db, rows_to_dicts, save_settings
-from .jobs import ALLOWED_COMMANDS, JOB_STATUSES, create_job, mark_interrupted_jobs, request_job_cancel
+from .jobs import ALLOWED_COMMANDS, JOB_STATUSES, create_job, request_job_cancel
 from .media_stats import summary
 from .metadata import (
     add_manual_media_tag,
@@ -68,11 +68,22 @@ except Exception:
 async def app_lifespan(_app: FastAPI):
     os.environ.setdefault("APP_DB", "/data/tg_media_manager.sqlite3")
     init_db()
-    mark_interrupted_jobs()
     for warning in auth_security_status()["security_warnings"]:
         print(f"TGMM_SECURITY_WARNING {warning}", flush=True)
-    start_monitor_thread()
-    yield
+    worker = None
+    if os.getenv("TGMM_WORKER_MODE", "embedded") == "embedded":
+        import sys
+        worker = subprocess.Popen([sys.executable, "-m", "backend.app.worker"])
+    try:
+        yield
+    finally:
+        if worker is not None:
+            worker.terminate()
+            try:
+                worker.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                worker.kill()
+                worker.wait()
 
 
 app = FastAPI(title="TG Media Manager", lifespan=app_lifespan)
@@ -548,7 +559,7 @@ def api_metadata_backfill(limit: int = Query(200, ge=1, le=5000)) -> dict:
 JOB_SUMMARY_COLUMNS = """
     id, command, status, progress, message, created_at, started_at, finished_at,
     stage, current_item, processed, total, success_count, failed_count,
-    skipped_count, cancel_requested, heartbeat_at
+    skipped_count, cancel_requested, heartbeat_at, checkpoint, attempts
 """
 
 

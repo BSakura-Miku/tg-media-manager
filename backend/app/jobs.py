@@ -12,11 +12,13 @@ import time
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from .db import connect, get_settings
+from .db import connect, get_settings, db_path
 from .metadata import backfill_media_hashes, backfill_media_metadata, import_vision_outputs, rebuild_metadata_index, rebuild_semantic_index, rebuild_similarity_index, train_vision_calibrators, transcribe_videos
 from .model_manager import pull_model
 from .thumbnail_tools import repair_thumbnail_cache
 
+
+active_process = None
 
 ALLOWED_COMMANDS = {
     "workflow-new-downloads": [["scan"], ["analyze-filenames"], ["classify-keywords"], ["apply"], ["refresh-state"], ["__metadata_index__"]],
@@ -153,55 +155,47 @@ def normalize_job_options(command: str, options: dict | None = None) -> dict:
     return normalized
 
 
+def plan_for(command):
+    steps = ALLOWED_COMMANDS[command]
+    return [steps] if isinstance(steps[0], str) else steps
+
+
+def configured_roots(settings):
+    root = settings.get("media_root") or os.environ.get("MEDIA_ROOT", "/media")
+    return [root, settings.get("output_root") or os.environ.get("MEDIA_OUTPUT_ROOT") or root,
+            settings.get("source_dirs") or os.environ.get("MEDIA_SOURCE_DIRS", "")]
+
+
 def create_job(command: str, options: dict | None = None) -> int:
     if command not in ALLOWED_COMMANDS:
         raise ValueError(f"Unsupported command: {command}")
-    job_options = normalize_job_options(command, options)
+    payload = json.dumps(normalize_job_options(command, options), sort_keys=True)
+    roots = json.dumps(configured_roots(get_settings()))
     with connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        active = conn.execute("SELECT id, command, status FROM jobs WHERE status IN ('queued', 'running') ORDER BY id DESC LIMIT 1").fetchone()
-        if active is not None:
-            raise RuntimeError(f"Job #{active['id']} ({active['command']}) is still {active['status']}")
-        cur = conn.execute("INSERT INTO jobs (command, status, message, progress) VALUES (?, 'queued', '', 0)", (command,))
-        job_id = int(cur.lastrowid)
-    thread = threading.Thread(target=run_job, args=(job_id, command, job_options), daemon=True)
-    thread.start()
-    return job_id
-
-
-def mark_interrupted_jobs() -> int:
-    with connect() as conn:
-        rows = conn.execute("SELECT id FROM jobs WHERE status IN ('queued', 'running')").fetchall()
-        if not rows:
-            return 0
-        conn.execute(
-            """
-            UPDATE jobs
-            SET status='interrupted',
-                finished_at=CURRENT_TIMESTAMP,
-                message='interrupted by service restart; cached outputs are kept and the job can be rerun',
-                stderr=CASE
-                    WHEN stderr='' THEN 'interrupted by service restart'
-                    ELSE stderr || char(10) || 'interrupted by service restart'
-                END,
-                heartbeat_at=CURRENT_TIMESTAMP
-            WHERE status IN ('queued', 'running')
-            """
-        )
-    return len(rows)
+        if conn.execute("""SELECT 1 FROM jobs WHERE status IN ('queued','running')
+                         AND command=? AND options_json=?""", (command,payload)).fetchone():
+            raise RuntimeError("This task is already queued or running")
+        cur = conn.execute("""INSERT INTO jobs(command,status,options_json,plan_json,roots_json)
+                           VALUES(?,'queued',?,?,?)""", (command,payload,json.dumps(plan_for(command)),roots))
+        return int(cur.lastrowid)
 
 
 def cancel_file(job_id: int) -> Path:
-    return Path(os.environ.get("JOB_CANCEL_DIR", "/tmp/tgmm-jobs")) / f"{job_id}.cancel"
+    return Path(os.environ.get("JOB_CANCEL_DIR", db_path().parent / "cancel")) / f"{job_id}.cancel"
 
 
 def request_job_cancel(job_id: int) -> None:
     with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
         if row is None:
             raise ValueError("Job not found")
         if row["status"] not in {"queued", "running"}:
             raise RuntimeError(f"Job is already {row['status']}")
+        if row["status"] == "queued":
+            conn.execute("UPDATE jobs SET cancel_requested=1,status='cancelled',finished_at=CURRENT_TIMESTAMP WHERE id=?", (job_id,))
+            return
         conn.execute(
             "UPDATE jobs SET cancel_requested=1, message='cancel requested', heartbeat_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('queued','running')",
             (job_id,),
@@ -221,6 +215,8 @@ def is_cancel_requested(job_id: int) -> bool:
 
 def hardware_env(settings: dict) -> dict[str, str]:
     env = os.environ.copy()
+    for key in ("APP_SECRET", "APP_PASSWORD"):
+        env.pop(key, None)
     compute = (settings.get("compute_device") or os.environ.get("COMPUTE_DEVICE", "auto")).lower()
     ffmpeg = settings.get("ffmpeg_hwaccel") or os.environ.get("FFMPEG_HWACCEL", "auto")
     face = settings.get("face_providers") or os.environ.get("FACE_PROVIDERS", "")
@@ -355,6 +351,7 @@ def record_progress_line(job_id: int, line: str, stage: str, stdout_tail: list[s
 def run_external_step(job_id: int, step_args: list[str], env: dict, stage: str) -> tuple[int, str, str]:
     stdout_lines: list[str] = []
     stderr_text = ""
+    global active_process
     proc = subprocess.Popen(
         step_args,
         text=True,
@@ -363,6 +360,7 @@ def run_external_step(job_id: int, step_args: list[str], env: dict, stage: str) 
         env={**env, "TGMM_CANCEL_FILE": str(cancel_file(job_id))},
         start_new_session=True,
     )
+    active_process = proc
     last_heartbeat = time.time()
     while True:
         if proc.stdout is not None:
@@ -394,12 +392,15 @@ def run_external_step(job_id: int, step_args: list[str], env: dict, stage: str) 
                     os.killpg(proc.pid, signal.SIGKILL)
                 except Exception:
                     proc.kill()
+            proc.wait()
+            active_process = None
             return 130, "\n".join(stdout_lines), "cancelled"
         if time.time() - last_heartbeat > 5:
             update_job_progress(job_id, stage=stage, message=f"{stage} running", stdout="\n".join(stdout_lines)[-20000:])
             last_heartbeat = time.time()
         time.sleep(0.05)
     returncode = proc.wait()
+    active_process = None
     if returncode:
         stderr_text = "\n".join(stdout_lines)[-20000:]
     return returncode, "\n".join(stdout_lines), stderr_text
@@ -532,12 +533,14 @@ def assess_quality_gate(diagnostics: dict) -> dict:
 def run_job(job_id: int, command: str, options: dict | None = None) -> None:
     job_options = normalize_job_options(command, options)
     settings = get_settings()
-    media_root = settings.get("media_root") or os.environ.get("MEDIA_ROOT", "/media")
-    output_root = settings.get("output_root") or os.environ.get("MEDIA_OUTPUT_ROOT") or media_root
-    source_dirs = settings.get("source_dirs") or os.environ.get("MEDIA_SOURCE_DIRS", "")
-    steps = ALLOWED_COMMANDS[command]
-    if steps and isinstance(steps[0], str):
-        steps = [steps]
+    media_root, output_root, source_dirs = configured_roots(settings)
+    steps = plan_for(command)
+    with connect() as conn:
+        record = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+    if record["roots_json"] and json.loads(record["roots_json"]) != [media_root,output_root,source_dirs]:
+        raise RuntimeError("Library configuration changed after enqueue")
+    if record["plan_json"] and json.loads(record["plan_json"]) != steps:
+        raise RuntimeError("Workflow changed after enqueue")
     base_args = [sys.executable, str(core_script()), "--root", media_root, "--output-root", output_root]
     env = hardware_env(settings)
     env["TGMM_BATCH"] = f"job-{job_id}"
@@ -591,10 +594,12 @@ def run_job(job_id: int, command: str, options: dict | None = None) -> None:
     try:
         stdout_parts = []
         stderr_parts = []
-        job_warnings: list[str] = []
+        job_warnings: list[str] = json.loads(record["warnings_json"])
         returncode = 0
         total_steps = len(steps)
         for index, step in enumerate(steps, start=1):
+            if index <= record["checkpoint"]:
+                continue
             if is_cancel_requested(job_id):
                 returncode = 130
                 break
@@ -754,6 +759,14 @@ def run_job(job_id: int, command: str, options: dict | None = None) -> None:
             update_job_progress(job_id, progress=int(index / max(1, total_steps) * 100), message=f"{stage} done")
             if returncode not in {0, 2}:
                 break
+            if returncode == 2:
+                job_warnings.append(f"{stage} returned warnings")
+            if is_cancel_requested(job_id):
+                returncode = 130
+                break
+            with connect() as conn:
+                conn.execute("UPDATE jobs SET checkpoint=?,warnings_json=? WHERE id=?",
+                             (index,json.dumps(job_warnings),job_id))
         status = "warning" if returncode == 0 and job_warnings else "done" if returncode == 0 else ("warning" if returncode == 2 else "cancelled" if returncode == 130 else "failed")
         with connect() as conn:
             if status in {"done", "warning"}:

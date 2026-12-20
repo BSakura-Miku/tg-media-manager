@@ -6,11 +6,17 @@ from pathlib import Path
 from typing import Iterable, Mapping
 
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 TABLE_COLUMN_MIGRATIONS: dict[str, Mapping[str, str]] = {
     "jobs": {
+        "options_json": "TEXT NOT NULL DEFAULT '{}'",
+        "checkpoint": "INTEGER NOT NULL DEFAULT 0",
+        "plan_json": "TEXT NOT NULL DEFAULT ''",
+        "roots_json": "TEXT NOT NULL DEFAULT ''",
+        "warnings_json": "TEXT NOT NULL DEFAULT '[]'",
+        "attempts": "INTEGER NOT NULL DEFAULT 0",
         "stage": "TEXT NOT NULL DEFAULT ''",
         "current_item": "TEXT NOT NULL DEFAULT ''",
         "processed": "INTEGER NOT NULL DEFAULT 0",
@@ -247,6 +253,15 @@ def snapshot(reason: str) -> None:
 
 
 def init_db() -> None:
+    import fcntl
+    path = db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(".migration.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _initialize()
+
+
+def _initialize():
     with connect() as conn:
         if _table_exists(conn, "schema_version"):
             version = conn.execute("SELECT version FROM schema_version WHERE id=1").fetchone()

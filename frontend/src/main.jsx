@@ -1882,11 +1882,6 @@ function App() {
   }
 
   async function start(command) {
-    if (jobs.some(job => job.status === 'running' || job.status === 'queued')) {
-      setActive('jobs');
-      setError(t.runningJobGuard);
-      return;
-    }
     if (command.startsWith('workflow-')) {
       const ok = window.confirm(t.workflowConfirm);
       if (!ok) return;
@@ -2357,12 +2352,12 @@ function App() {
               setActive={setActive}
               t={t}
             />
-            <WorkflowPanel t={t} start={start} busy={busy || hasRunning} />
+            <WorkflowPanel t={t} start={start} busy={busy} />
             <details className="panel advancedPanel">
               <summary><span>{t.advancedCommands}</span><small>{t.commandGuide}</small></summary>
               <CommandGuide t={t} />
               <div className="panelHead"><h2>{t.runJobs}</h2><span>{busy ? t.starting : hasRunning ? t.running : t.ready}</span></div>
-              <div className="commandGrid">{commands.map(([command, label, Icon, help]) => <CommandButton key={command} command={command} label={label} Icon={Icon} help={help} busy={busy || hasRunning} start={start} t={t} />)}</div>
+              <div className="commandGrid">{commands.map(([command, label, Icon, help]) => <CommandButton key={command} command={command} label={label} Icon={Icon} help={help} busy={busy} start={start} t={t} />)}</div>
             </details>
             <section className="twoCol"><BucketPanel title={t.keywordBuckets} rows={summary?.keywords || []} /><VisionPanel vision={vision} t={t} /><SourcePanel leftovers={leftovers} title={t.sourceLeftovers} /></section>
           </>

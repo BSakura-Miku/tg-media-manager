@@ -180,3 +180,45 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(len(all_ids), 21)
         self.assertEqual(page(limit=7,after_id=all_ids[6]), all_ids[7:14])
         self.assertEqual(page(limit=7,offset=7), all_ids[7:14])
+
+    def test_durable_queue_cancel_and_restart(self):
+        from backend.app import worker
+        first = jobs.create_job("index-metadata")
+        second = jobs.create_job("scan")
+        with self.assertRaises(RuntimeError):
+            jobs.create_job("scan")
+        jobs.request_job_cancel(second)
+        self.assertEqual(worker.claim()["id"], first)
+        self.assertIsNone(worker.claim())
+        worker.recover()
+        self.assertTrue(worker.run_next())
+        self.assertFalse(worker.run_next())
+        with db.connect() as conn:
+            self.assertEqual([tuple(i) for i in conn.execute("SELECT status,attempts FROM jobs ORDER BY id")],
+                             [("done",2), ("cancelled",0)])
+
+    def test_never_replays_interrupted_moves(self):
+        from backend.app import worker
+        jobs.create_job("apply")
+        worker.claim()
+        worker.recover()
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT status FROM jobs").fetchone()[0], "interrupted")
+
+    def test_worker_lease_and_checkpoint(self):
+        from backend.app import worker
+        with worker.lease():
+            with self.assertRaises(BlockingIOError):
+                with worker.lease():
+                    pass
+        key = jobs.create_job("workflow-transcribe-sample")
+        with db.connect() as conn:
+            conn.execute("UPDATE jobs SET checkpoint=1 WHERE id=?", (key,))
+        with patch.object(jobs, "rebuild_metadata_index") as skipped, patch.object(
+            jobs, "transcribe_videos",return_value={"ok":True,"failed":0}
+        ) as transcribe:
+            worker.run_next()
+        skipped.assert_not_called()
+        transcribe.assert_called_once()
+        with db.connect() as conn:
+            self.assertEqual(tuple(conn.execute("SELECT status,checkpoint FROM jobs").fetchone()), ("done",2))
