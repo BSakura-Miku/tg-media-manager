@@ -13,12 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from backend.app.metadata import (
-    extract_audio_wav,
-    load_faster_whisper_model,
-    transcript_to_vtt,
-    transcribe_with_faster_whisper,
-)
+from backend.app.speech import extract_audio_wav, load_faster_whisper_model, transcript_to_vtt, transcribe_with_faster_whisper
 
 
 def media_duration(path: Path) -> float:

@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from backend.app import metadata
+from backend.app import speech as metadata
 from backend.app.subtitles import (
     contains_translation,
     normalize_language_code,

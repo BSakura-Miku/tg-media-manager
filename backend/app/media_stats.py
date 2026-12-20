@@ -6,17 +6,8 @@ import os
 import time
 from collections import Counter
 from pathlib import Path
+from .sources import media_root, output_root
 from .db import connect, get_settings, init_db
-
-
-def media_root() -> Path:
-    settings = get_settings()
-    return Path(settings.get("media_root") or os.environ.get("MEDIA_ROOT", "/media"))
-
-
-def output_root() -> Path:
-    settings = get_settings()
-    return Path(settings.get("output_root") or settings.get("media_root") or os.environ.get("MEDIA_OUTPUT_ROOT") or os.environ.get("MEDIA_ROOT", "/media"))
 
 
 _SUMMARY_CACHE: tuple[float, dict] | None = None
@@ -186,10 +177,11 @@ def indexed_media_storage() -> dict:
 def summary() -> dict:
     global _SUMMARY_CACHE
     now = time.time()
-    if _SUMMARY_CACHE and now - _SUMMARY_CACHE[0] < SUMMARY_TTL_SECONDS:
-        return _SUMMARY_CACHE[1]
     root = media_root()
     library = output_root()
+    if (_SUMMARY_CACHE and now - _SUMMARY_CACHE[0] < SUMMARY_TTL_SECONDS
+            and _SUMMARY_CACHE[1]["root"] == str(root) and _SUMMARY_CACHE[1]["output_root"] == str(library)):
+        return _SUMMARY_CACHE[1]
     manifests = library / "_MANIFESTS"
     state = read_json(manifests / "library_state.json")
     rollup_cache: dict | None = None

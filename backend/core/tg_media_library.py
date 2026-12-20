@@ -612,11 +612,13 @@ def iter_source_files(config: Config):
     sources = [config.root / item.strip().strip("/") for item in (config.source_dirs or []) if item.strip()]
     if not sources:
         sources = [config.root]
+    def fail(exc):
+        raise exc
     for source in sources:
         source.resolve().relative_to(config.root.resolve())
         if not source.is_dir():
             raise OSError("Configured source unavailable")
-        for dirpath, dirnames, filenames in os.walk(source):
+        for dirpath, dirnames, filenames in os.walk(source, onerror=fail):
             current = Path(dirpath)
             dirnames[:] = [d for d in dirnames if not (current == config.root and d in ORGANIZED_TOPS)]
             for filename in filenames:
@@ -629,10 +631,7 @@ def build_rows(config: Config) -> list[dict[str, str]]:
     rows: list[dict[str, str]] = []
     scanned = 0
     for path in iter_source_files(config):
-        try:
-            stat = path.stat()
-        except Exception:
-            continue
+        stat = path.stat()
         ext = path.suffix.lower() or "[none]"
         kind = media_type(ext)
         digest = partial_hash(path)
@@ -654,6 +653,7 @@ def build_rows(config: Config) -> list[dict[str, str]]:
                 "extension": ext,
                 "type": kind,
                 "size_bytes": str(stat.st_size),
+                "mtime_ns": str(stat.st_mtime_ns),
                 "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stat.st_mtime)),
                 "hash": digest,
                 "hash8": digest[:8] if not digest.startswith("ERR_") else digest,
@@ -744,6 +744,7 @@ def write_scan_outputs(config: Config, rows: list[dict[str, str]]) -> None:
         "type",
         "size_bytes",
         "mtime",
+        "mtime_ns",
         "hash",
         "hash8",
         "duration",
@@ -785,14 +786,19 @@ def write_scan_outputs(config: Config, rows: list[dict[str, str]]) -> None:
                 "flags": row["flags"],
                 "hash": row["hash"],
                 "size_bytes": row["size_bytes"],
+                "mtime_ns": row.get("mtime_ns", ""),
             }
         )
 
-    move_fields = ["action", "original_path", "planned_path", "type", "canonical_actor", "actor_candidates", "flags", "hash", "size_bytes"]
-    with (config.manifests / "move_plan.csv").open("w", newline="", encoding="utf-8-sig") as handle:
+    move_fields = ["action", "original_path", "planned_path", "type", "canonical_actor", "actor_candidates", "flags", "hash", "size_bytes", "mtime_ns"]
+    pending_plan = config.manifests / f".move_plan-{uuid4().hex}.tmp"
+    with pending_plan.open("x", newline="", encoding="utf-8-sig") as handle:
         writer = csv.DictWriter(handle, fieldnames=move_fields)
         writer.writeheader()
         writer.writerows(move_rows)
+        handle.flush()
+        os.fsync(handle.fileno())
+    pending_plan.replace(config.manifests / "move_plan.csv")
 
     plan_by_original = {row["original_path"]: row["planned_path"] for row in move_rows}
     groups: dict[tuple[str, str, str], list[dict[str, str]]] = defaultdict(list)
@@ -900,19 +906,19 @@ def apply_plan(config: Config, limit: int | None, include_review: bool) -> None:
     applied = config.manifests / "applied_moves.csv"
     rows = []
     for row in dict_rows_from_csv(plan):
-            if row["action"] != "move":
-                continue
-            if "needs_age_review" in row.get("flags", "") and not row["planned_path"].startswith("_REVIEW/NeedsManualCheck/"):
-                continue
-            if not include_review and row["planned_path"].startswith("_REVIEW/NeedsManualCheck"):
-                continue
-            src = config.root / row["original_path"]
-            dst = config.library_root / row["planned_path"]
-            if not src.exists() or dst.exists():
-                continue
-            rows.append(row)
-            if limit and len(rows) >= limit:
-                break
+        if row["action"] != "move":
+            continue
+        if "needs_age_review" in row.get("flags", "") and not row["planned_path"].startswith("_REVIEW/NeedsManualCheck/"):
+            continue
+        if not include_review and row["planned_path"].startswith("_REVIEW/NeedsManualCheck"):
+            continue
+        src = config.root / row["original_path"]
+        dst = config.library_root / row["planned_path"]
+        if not src.exists() or dst.exists():
+            continue
+        rows.append(row)
+        if limit and len(rows) >= limit:
+            break
 
     new_file = not applied.exists()
     moved = 0
@@ -927,7 +933,9 @@ def apply_plan(config: Config, limit: int | None, include_review: bool) -> None:
             operations.checked(config.root, src)
             operations.checked(config.library_root, dst)
             before = partial_hash(src)
-            if before.startswith("ERR_") or before != row["hash"] or src.stat().st_size != int(row["size_bytes"]):
+            stat = src.stat()
+            if (before.startswith("ERR_") or before != row["hash"] or stat.st_size != int(row["size_bytes"])
+                    or (row.get("mtime_ns") and stat.st_mtime_ns != int(row["mtime_ns"]))):
                 raise ValueError("Source changed since scan; regenerate move plan")
             config.move(src, dst, source_root=config.root, kind="apply")
             after = partial_hash(dst)
@@ -2917,9 +2925,13 @@ def main() -> None:
     output_root = Path(args.output_root) if args.output_root else None
     source_dirs = [item.strip() for item in args.source_dirs.split(",") if item.strip()] if args.source_dirs else None
     config = Config(root=Path(args.root), output_root=output_root, source_dirs=source_dirs, fast=not getattr(args, "full_media_probe", False))
+    if config.root.is_dir():
+        config.root = config.root.resolve()
+    if config.output_root:
+        config.output_root = config.output_root.resolve()
     if not config.root.is_dir() or not config.library_root.is_dir():
         raise OSError("Source or output directory unavailable")
-    if args.command in {"apply", "classify-keywords", "normalize-organized", "organize-review", "rollback",
+    if args.command in {"scan","apply", "classify-keywords", "normalize-organized", "organize-review", "rollback",
                         "rename-actor", "exclude-actor", "recover-moves"} or getattr(args, "apply", False):
         with operations.writer(config.library_root):
             print(f"batch={config.batch}", flush=True)

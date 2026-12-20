@@ -1,0 +1,11 @@
+.recovery { display: grid; gap: 18px; min-width: 0; }
+.recovery .panel { min-width: 0; }
+.recovery h2, .recoveryRow, .recovery button { display: flex; align-items: center; gap: 10px; }
+.recovery h2 { margin: 0 0 16px; }
+.recovery dl { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); }
+.recovery dd { margin: 6px 0 0; font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.recovery dt, .recovery small, .recovery p { color: var(--muted); }
+.recoveryRow { justify-content: space-between; padding: 14px 0; border-top: 1px solid var(--hairline); }
+.recoveryRow span { min-width: 0; overflow-wrap: anywhere; }
+.recoveryRow small { display: block; margin-top: 4px; }
+.recoveryRow button, .recoveryRow strong { flex-shrink: 0; }

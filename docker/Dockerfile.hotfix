@@ -6,10 +6,15 @@ COPY scripts/sqlite_backup.py /app/scripts/sqlite_backup.py
 COPY frontend/dist/ /app/frontend/dist/
 
 ARG APP_VERSION=dev
-ARG APP_SEMVER=1.0.0
+ARG APP_SEMVER=2.0.0
 ARG APP_IMAGE=tg-media-manager
 ARG APP_BUILT_AT=
 ENV APP_VERSION=$APP_VERSION
 ENV APP_SEMVER=$APP_SEMVER
 ENV APP_IMAGE=$APP_IMAGE
 ENV APP_BUILT_AT=$APP_BUILT_AT
+
+LABEL org.opencontainers.image.version=$APP_SEMVER \
+      org.opencontainers.image.revision=$APP_VERSION \
+      org.opencontainers.image.created=$APP_BUILT_AT \
+      org.opencontainers.image.ref.name=$APP_IMAGE

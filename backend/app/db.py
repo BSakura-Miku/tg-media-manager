@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import fcntl
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterable, Mapping
 
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 
 TABLE_COLUMN_MIGRATIONS: dict[str, Mapping[str, str]] = {
@@ -181,6 +183,21 @@ def db_path() -> Path:
     return Path(os.environ.get("APP_DB", "/data/tg_media_manager.sqlite3"))
 
 
+class LibraryBusy(RuntimeError):
+    pass
+
+
+@contextmanager
+def library_gate():
+    """Serialize a whole background job against manual filesystem changes."""
+    with db_path().with_suffix(".library.lock").open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise LibraryBusy("Another library operation is active") from exc
+        yield
+
+
 def connect() -> sqlite3.Connection:
     path = db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -193,7 +210,9 @@ def connect() -> sqlite3.Connection:
 
 
 def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
-    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is not None
+    return (
+        conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is not None
+    )
 
 
 def _ensure_columns(conn: sqlite3.Connection, table: str, columns: Mapping[str, str]) -> None:
@@ -247,13 +266,13 @@ def migrate_schema(conn: sqlite3.Connection, *, record_version: bool = True) -> 
 def snapshot(reason: str) -> None:
     from scripts.sqlite_backup import create_backup
     from uuid import uuid4
+
     source = db_path()
     target = source.parent / "backups" / f"{source.stem}-{reason}-{uuid4().hex}.sqlite3"
     create_backup(source, target)
 
 
 def init_db() -> None:
-    import fcntl
     path = db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.with_suffix(".migration.lock").open("a") as lock:
@@ -526,7 +545,10 @@ def _initialize():
             CREATE INDEX IF NOT EXISTS idx_media_embeddings_kind ON media_embeddings(kind);
             """
         )
+        from .fulltext import install
+
         migrate_schema(conn)
+        install(conn)
         conn.execute("""CREATE INDEX IF NOT EXISTS idx_media_page ON media_items
                      (root, risk_state, mtime DESC, id DESC) WHERE missing_since IS NULL""")
 

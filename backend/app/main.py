@@ -21,32 +21,19 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from .db import connect, get_settings, init_db, rows_to_dicts, save_settings
-from .jobs import ALLOWED_COMMANDS, JOB_STATUSES, create_job, request_job_cancel
+from .sources import output_root
+from .db import LibraryBusy, library_gate, connect, get_settings, init_db, save_settings
+from .jobs import ALLOWED_COMMANDS, create_job
+from .job_routes import api_jobs as api_jobs, router as job_routes
+from .library_routes import router as library_routes
 from .media_stats import summary
-from .metadata import (
-    add_manual_media_tag,
-    media_by_relative_paths,
-    media_detail,
-    media_index_diagnostics,
-    media_for_author,
-    media_query,
-    mime_for,
-    parse_natural_search,
-    risk_queue,
-    semantic_media_search,
-    set_tag_feedback,
-    set_manual_author,
-    set_media_favorite,
-    soft_delete_media,
-    restore_media,
-    similar_media,
-    similarity_groups,
-    subtitle_for_media,
-    tag_graph,
-    understand_search_query,
-    vision_calibrator_status,
-)
+from .diagnostics import media_index_diagnostics
+from .vision import vision_calibrator_status
+from .catalog import add_manual_media_tag, media_query, set_tag_feedback, set_manual_author, set_media_favorite
+from .search import parse_natural_search, semantic_media_search, understand_search_query
+from .details import media_by_relative_paths, media_detail, media_for_author, risk_queue, similar_media, tag_graph
+from .speech import subtitle_for_media
+from .similarity import mime_for, similarity_groups
 from .model_manager import (
     MODEL_REGISTRY,
     delete_model,
@@ -87,6 +74,8 @@ async def app_lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="TG Media Manager", lifespan=app_lifespan)
+app.include_router(job_routes)
+app.include_router(library_routes)
 
 
 def env_bool(name: str, default: bool = False) -> bool:
@@ -374,6 +363,20 @@ def auth_security_status() -> dict:
 
 
 @app.middleware("http")
+async def serialize_library_changes(request: Request, call_next):
+    path = request.url.path
+    manual = path.startswith(("/api/authors/", "/api/face-groups/", "/api/models/")) or (
+        path.startswith("/api/media/") and (request.method == "DELETE" or path.endswith(("/restore", "/rebuild"))))
+    if manual and request.method in ("POST","DELETE"):
+        try:
+            with library_gate():
+                return await call_next(request)
+        except LibraryBusy as exc:
+            return JSONResponse({"detail":str(exc)},status_code=409)
+    return await call_next(request)
+
+
+@app.middleware("http")
 async def optional_password_gate(request: Request, call_next):
     if not auth_enabled():
         return await call_next(request)
@@ -495,7 +498,7 @@ def health() -> dict:
 
 @app.get("/api/version")
 def api_version() -> dict:
-    app_version = os.environ.get("APP_SEMVER", "1.1.9").lstrip("v") or "1.1.9"
+    app_version = os.environ.get("APP_SEMVER", "2.0.0").lstrip("v") or "2.0.0"
     build_commit = os.environ.get("APP_VERSION", "dev")
     build_time = os.environ.get("APP_BUILT_AT", "")
     return {
@@ -554,63 +557,6 @@ def enqueue_job(command: str, options: dict | None = None) -> dict:
 @app.post("/api/media/metadata-backfill", status_code=202)
 def api_metadata_backfill(limit: int = Query(200, ge=1, le=5000)) -> dict:
     return enqueue_job("metadata-backfill", {"limit": limit})
-
-
-JOB_SUMMARY_COLUMNS = """
-    id, command, status, progress, message, created_at, started_at, finished_at,
-    stage, current_item, processed, total, success_count, failed_count,
-    skipped_count, cancel_requested, heartbeat_at, checkpoint, attempts
-"""
-
-
-@app.get("/api/jobs")
-def api_jobs(limit: int = Query(120, ge=1, le=300), status: str = Query("", max_length=40)) -> list[dict]:
-    with connect() as conn:
-        if status in JOB_STATUSES:
-            rows = conn.execute(
-                f"SELECT {JOB_SUMMARY_COLUMNS} FROM jobs WHERE status=? ORDER BY id DESC LIMIT ?",
-                (status, limit),
-            ).fetchall()
-        else:
-            rows = conn.execute(f"SELECT {JOB_SUMMARY_COLUMNS} FROM jobs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-    return rows_to_dicts(rows)
-
-
-@app.get("/api/jobs/{job_id}")
-def api_job(job_id: int) -> dict:
-    with connect() as conn:
-        row = conn.execute(f"SELECT {JOB_SUMMARY_COLUMNS} FROM jobs WHERE id=?", (job_id,)).fetchone()
-    if row is None:
-        raise HTTPException(status_code=404, detail="Job not found")
-    return dict(row)
-
-
-@app.get("/api/jobs/{job_id}/log")
-def api_job_log(job_id: int) -> dict:
-    with connect() as conn:
-        row = conn.execute("SELECT id, command, status, stdout, stderr, message FROM jobs WHERE id=?", (job_id,)).fetchone()
-    if row is None:
-        raise HTTPException(status_code=404, detail="Job not found")
-    data = dict(row)
-    return {
-        "id": data["id"],
-        "command": data["command"],
-        "status": data["status"],
-        "message": data["message"],
-        "stdout": data["stdout"],
-        "stderr": data["stderr"],
-    }
-
-
-@app.post("/api/jobs/{job_id}/cancel")
-def api_cancel_job(job_id: int) -> dict:
-    try:
-        request_job_cancel(job_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except RuntimeError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return {"ok": True, "id": job_id}
 
 
 @app.post("/api/jobs")
@@ -745,16 +691,6 @@ def render_face_thumbnail(image_path: Path, bbox_value) -> bytes | None:
         return None
 
 
-def media_root() -> Path:
-    settings = get_settings()
-    return Path(settings.get("media_root") or os.environ.get("MEDIA_ROOT", "/media"))
-
-
-def output_root() -> Path:
-    settings = get_settings()
-    return Path(settings.get("output_root") or settings.get("media_root") or os.environ.get("MEDIA_OUTPUT_ROOT") or os.environ.get("MEDIA_ROOT", "/media"))
-
-
 def core_script_path() -> str:
     script = os.environ.get("CORE_SCRIPT", "/app/backend/core/tg_media_library.py")
     local_script = Path(__file__).resolve().parents[1] / "core" / "tg_media_library.py"
@@ -765,7 +701,8 @@ def core_script_path() -> str:
 
 def run_core_command(command: list[str], timeout: int = 120) -> subprocess.CompletedProcess:
     settings = default_settings()
-    args = ["python", core_script_path(), "--root", settings["media_root"], "--output-root", settings["output_root"], *command]
+    import sys
+    args = [sys.executable, core_script_path(), "--root", settings["media_root"], "--output-root", settings["output_root"], *command]
     return subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
 
 
@@ -784,7 +721,7 @@ def ffmpeg_hw_prefix() -> list[str]:
 
 THUMB_SIZE = (900, 900)
 MEDIA_THUMB_CACHE = "media_thumbs_v8"
-THUMB_CACHE_HEADERS = {"Cache-Control": "public, max-age=2592000, immutable"}
+THUMB_CACHE_HEADERS = {"Cache-Control": "private, max-age=86400"}
 THUMB_HEALTH_VERSION = "health-v2"
 _FRAME_INDEX_CACHE: dict[str, object] = {"mtime": -1.0, "rows": {}}
 _FRAME_INDEX_LOCK = threading.Lock()
@@ -1770,34 +1707,6 @@ def api_media_author(media_id: int, req: ManualAuthorRequest) -> dict:
         raise HTTPException(status_code=404, detail="Media not found")
 
 
-@app.get("/api/recycle-bin")
-def recycle_bin():
-    with connect() as conn:
-        rows = conn.execute("""SELECT id,filename,updated_at FROM media_items
-            WHERE root=? AND risk_state='deleted' ORDER BY updated_at DESC""", (str(output_root()),)).fetchall()
-    return rows_to_dicts(rows)
-
-
-@app.post("/api/media/{media_id}/restore")
-def api_restore_media(media_id: int):
-    try:
-        return restore_media(media_id)
-    except (ValueError, RuntimeError, OSError) as exc:
-        raise HTTPException(409, str(exc)) from exc
-
-
-@app.delete("/api/media/{media_id}")
-def api_media_delete(media_id: int) -> dict:
-    try:
-        return soft_delete_media(media_id)
-    except KeyError:
-        raise HTTPException(status_code=404, detail="Media not found")
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
 @app.get("/api/media/{media_id}/file")
 def api_media_file(media_id: int):
     detail = checked_media_detail(media_id)
@@ -1936,13 +1845,6 @@ def api_media_contact_sheet_rebuild(media_id: int) -> dict:
         "contact_sheet": row.get("contact_sheet"),
         "frames": len([item for item in (row.get("frames") or "").split("|") if item]),
     }
-
-
-@app.get("/api/logs")
-def api_logs(limit: int = Query(20, ge=1, le=100)) -> dict:
-    with connect() as conn:
-        rows = conn.execute(f"SELECT {JOB_SUMMARY_COLUMNS} FROM jobs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-    return {"jobs": rows_to_dicts(rows)}
 
 
 def record_manual_job(command: str, stdout: str, stderr: str = "", status: str = "done") -> int:

@@ -1,5 +1,7 @@
 # TG Media Manager
 
+**v2.0.0** · [升级、运维与回滚说明](docs/v2-upgrade.md)
+
 Local Dockerized manager for a Telegram-downloaded media library.
 
 ## Quick Start
@@ -24,7 +26,7 @@ Default media mount in `docker-compose.yml`:
 
 - The dashboard and summary endpoints are read-only.
 - Jobs that move files must be started explicitly.
-- All moves are logged through the existing `_MANIFESTS/applied_moves.csv` workflow.
+- File moves use a verified SQLite journal. The original apply command also exports `_MANIFESTS/applied_moves.csv` for compatibility.
 - Face and image model support is designed for local-only inference; no uploads are performed.
 - Web Settings are stored in `/data/tg_media_manager.sqlite3`, not baked into the Docker image.
 - NAS deployments require `APP_PASSWORD` and an independent random `APP_SECRET` in the local Compose `.env` file.
@@ -77,10 +79,11 @@ It follows the existing NAS style: project data is stored in relative `./data` a
 /volume4/BS-Secondary/BS-Media2/BS-Lsp/Tgdownloads/LSP
 ```
 
-Start on NAS:
+For a new NAS install, prepare a fresh project directory with the NAS Compose file and environment template. Existing installations should follow [the upgrade guide](docs/v2-upgrade.md).
 
 ```bash
 cd /volume1/docker/tg-media-manager
+cp docker-compose.nas.yml docker-compose.yaml
 cp .env.nas.example .env
 # Replace both placeholder values before starting. Keep APP_SECRET different
 # from APP_PASSWORD; `openssl rand -hex 32` is suitable for APP_SECRET.
@@ -91,10 +94,10 @@ The NAS image can also be transferred without Docker Hub:
 
 ```bash
 docker buildx build --platform linux/amd64 \
-  --build-arg APP_SEMVER=1.2.0 \
-  -t tg-media-manager:nas-1.2.0-amd64 \
+  --build-arg APP_SEMVER=2.0.0 \
+  -t tg-media-manager:2.0.0-amd64 \
   -f docker/Dockerfile.clip --load .
-docker save tg-media-manager:nas-1.2.0-amd64 -o /tmp/tg-media-manager-1.2.0.tar
+docker save tg-media-manager:2.0.0-amd64 -o /tmp/tg-media-manager-2.0.0.tar
 ```
 
 Back up the database before changing the image. Because SQLite runs in WAL

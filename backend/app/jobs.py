@@ -12,8 +12,13 @@ import time
 from contextlib import redirect_stdout
 from pathlib import Path
 
+from .sources import configured_roots
 from .db import connect, get_settings, db_path
-from .metadata import backfill_media_hashes, backfill_media_metadata, import_vision_outputs, rebuild_metadata_index, rebuild_semantic_index, rebuild_similarity_index, train_vision_calibrators, transcribe_videos
+from .indexing import backfill_media_hashes, backfill_media_metadata, rebuild_metadata_index
+from .vision import import_vision_outputs, train_vision_calibrators
+from .search import rebuild_semantic_index
+from .speech import transcribe_videos
+from .similarity import rebuild_similarity_index
 from .model_manager import pull_model
 from .thumbnail_tools import repair_thumbnail_cache
 
@@ -21,11 +26,54 @@ from .thumbnail_tools import repair_thumbnail_cache
 active_process = None
 
 ALLOWED_COMMANDS = {
-    "workflow-new-downloads": [["scan"], ["analyze-filenames"], ["classify-keywords"], ["apply"], ["refresh-state"], ["__metadata_index__"]],
-    "workflow-review-cleanup": [["normalize-organized"], ["classify-keywords"], ["organize-review"], ["refresh-state"], ["__metadata_index__"]],
-    "workflow-face-balanced": [["extract-frames"], ["face-scan"], ["face-cluster", "--threshold", "0.80"], ["face-cluster-report"], ["apply-face-groups"]],
+    "workflow-new-downloads": [
+        ["scan"],
+        ["analyze-filenames"],
+        ["classify-keywords"],
+        ["apply"],
+        ["refresh-state"],
+        ["__metadata_index__"],
+    ],
+    "workflow-review-cleanup": [
+        ["normalize-organized"],
+        ["classify-keywords"],
+        ["organize-review"],
+        ["refresh-state"],
+        ["__metadata_index__"],
+    ],
+    "workflow-face-balanced": [
+        ["extract-frames"],
+        ["face-scan"],
+        ["face-cluster", "--threshold", "0.80"],
+        ["face-cluster-report"],
+        ["apply-face-groups"],
+    ],
     "workflow-vision-plan": [["extract-frames"], ["vision-scan"], ["__vision_index__"], ["apply-vision-labels"]],
-    "workflow-full-library": [["scan"], ["analyze-filenames"], ["classify-keywords"], ["apply"], ["normalize-organized"], ["organize-review"], ["refresh-state"], ["extract-frames"], ["face-scan"], ["face-cluster", "--threshold", "0.80"], ["face-cluster-report"], ["apply-face-groups"], ["vision-scan"], ["__vision_index__"], ["apply-vision-labels"], ["dedupe-organized", "--apply"], ["__metadata_index__"], ["__metadata_backfill__"], ["__similarity_index__"], ["__transcribe__"], ["__thumbnail_repair__"], ["__semantic_index__"], ["__quality_gate__"]],
+    "workflow-full-library": [
+        ["scan"],
+        ["analyze-filenames"],
+        ["classify-keywords"],
+        ["apply"],
+        ["normalize-organized"],
+        ["organize-review"],
+        ["refresh-state"],
+        ["extract-frames"],
+        ["face-scan"],
+        ["face-cluster", "--threshold", "0.80"],
+        ["face-cluster-report"],
+        ["apply-face-groups"],
+        ["vision-scan"],
+        ["__vision_index__"],
+        ["apply-vision-labels"],
+        ["dedupe-organized", "--apply"],
+        ["__metadata_index__"],
+        ["__metadata_backfill__"],
+        ["__similarity_index__"],
+        ["__transcribe__"],
+        ["__thumbnail_repair__"],
+        ["__semantic_index__"],
+        ["__quality_gate__"],
+    ],
     "workflow-transcribe-sample": [["__metadata_index__"], ["__transcribe_sample__"]],
     "model-pull-openclip-vit-l": [["__model_pull__", "openclip-vit-l"]],
     "model-pull-openclip-vit-h": [["__model_pull__", "openclip-vit-h"]],
@@ -38,7 +86,14 @@ ALLOWED_COMMANDS = {
     "model-pull-sensevoice-fsmn-vad-gguf": [["__model_pull__", "sensevoice-fsmn-vad-gguf"]],
     "model-pull-sensevoice-llamacpp-runtime": [["__model_pull__", "sensevoice-llamacpp-runtime"]],
     "model-pull-custom-detector-onnx": [["__model_pull__", "custom-detector-onnx"]],
-    "model-pull-recommended": [["__model_pull__", "openclip-vit-l"], ["__model_pull__", "insightface-buffalo-l"], ["__model_pull__", "faster-whisper-medium"], ["__model_pull__", "sensevoice-small-gguf"], ["__model_pull__", "sensevoice-fsmn-vad-gguf"], ["__model_pull__", "sensevoice-llamacpp-runtime"]],
+    "model-pull-recommended": [
+        ["__model_pull__", "openclip-vit-l"],
+        ["__model_pull__", "insightface-buffalo-l"],
+        ["__model_pull__", "faster-whisper-medium"],
+        ["__model_pull__", "sensevoice-small-gguf"],
+        ["__model_pull__", "sensevoice-fsmn-vad-gguf"],
+        ["__model_pull__", "sensevoice-llamacpp-runtime"],
+    ],
     "scan": ["scan"],
     "analyze-filenames": ["analyze-filenames"],
     "classify-keywords": ["classify-keywords"],
@@ -83,15 +138,17 @@ ALLOWED_COMMANDS = {
     "transcribe": ["__transcribe__"],
 }
 
-JOB_STATUSES = frozenset({
-    "queued",
-    "running",
-    "interrupted",
-    "done",
-    "warning",
-    "cancelled",
-    "failed",
-})
+JOB_STATUSES = frozenset(
+    {
+        "queued",
+        "running",
+        "interrupted",
+        "done",
+        "warning",
+        "cancelled",
+        "failed",
+    }
+)
 
 
 PIPELINE_STAGES = {
@@ -160,12 +217,6 @@ def plan_for(command):
     return [steps] if isinstance(steps[0], str) else steps
 
 
-def configured_roots(settings):
-    root = settings.get("media_root") or os.environ.get("MEDIA_ROOT", "/media")
-    return [root, settings.get("output_root") or os.environ.get("MEDIA_OUTPUT_ROOT") or root,
-            settings.get("source_dirs") or os.environ.get("MEDIA_SOURCE_DIRS", "")]
-
-
 def create_job(command: str, options: dict | None = None) -> int:
     if command not in ALLOWED_COMMANDS:
         raise ValueError(f"Unsupported command: {command}")
@@ -173,11 +224,17 @@ def create_job(command: str, options: dict | None = None) -> int:
     roots = json.dumps(configured_roots(get_settings()))
     with connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        if conn.execute("""SELECT 1 FROM jobs WHERE status IN ('queued','running')
-                         AND command=? AND options_json=?""", (command,payload)).fetchone():
+        if conn.execute(
+            """SELECT 1 FROM jobs WHERE status IN ('queued','running')
+                         AND command=? AND options_json=?""",
+            (command, payload),
+        ).fetchone():
             raise RuntimeError("This task is already queued or running")
-        cur = conn.execute("""INSERT INTO jobs(command,status,options_json,plan_json,roots_json)
-                           VALUES(?,'queued',?,?,?)""", (command,payload,json.dumps(plan_for(command)),roots))
+        cur = conn.execute(
+            """INSERT INTO jobs(command,status,options_json,plan_json,roots_json)
+                           VALUES(?,'queued',?,?,?)""",
+            (command, payload, json.dumps(plan_for(command)), roots),
+        )
         return int(cur.lastrowid)
 
 
@@ -194,7 +251,10 @@ def request_job_cancel(job_id: int) -> None:
         if row["status"] not in {"queued", "running"}:
             raise RuntimeError(f"Job is already {row['status']}")
         if row["status"] == "queued":
-            conn.execute("UPDATE jobs SET cancel_requested=1,status='cancelled',finished_at=CURRENT_TIMESTAMP WHERE id=?", (job_id,))
+            conn.execute(
+                "UPDATE jobs SET cancel_requested=1,status='cancelled',finished_at=CURRENT_TIMESTAMP WHERE id=?",
+                (job_id,),
+            )
             return
         conn.execute(
             "UPDATE jobs SET cancel_requested=1, message='cancel requested', heartbeat_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('queued','running')",
@@ -236,28 +296,52 @@ def hardware_env(settings: dict) -> dict[str, str]:
         openvino = openvino or "GPU"
     env["COMPUTE_DEVICE"] = compute
     env["FFMPEG_HWACCEL"] = ffmpeg
-    env["FFMPEG_HW_DEVICE"] = settings.get("ffmpeg_hw_device") or os.environ.get("FFMPEG_HW_DEVICE", "/dev/dri/renderD128")
+    env["FFMPEG_HW_DEVICE"] = settings.get("ffmpeg_hw_device") or os.environ.get(
+        "FFMPEG_HW_DEVICE", "/dev/dri/renderD128"
+    )
     env["FACE_PROVIDERS"] = face or "OpenVINOExecutionProvider,CPUExecutionProvider"
     env["OPENVINO_DEVICE"] = openvino or "GPU"
     env["OPENCLIP_MODEL"] = settings.get("openclip_model") or os.environ.get("OPENCLIP_MODEL", "ViT-L-14")
-    env["OPENCLIP_PRETRAINED"] = settings.get("openclip_pretrained") or os.environ.get("OPENCLIP_PRETRAINED", "laion2b_s32b_b82k")
-    env["OPENCLIP_STRONG_MODEL"] = settings.get("openclip_strong_model") or os.environ.get("OPENCLIP_STRONG_MODEL", "ViT-H-14")
-    env["OPENCLIP_STRONG_PRETRAINED"] = settings.get("openclip_strong_pretrained") or os.environ.get("OPENCLIP_STRONG_PRETRAINED", "laion2b_s32b_b79k")
-    env["OPENCLIP_STRONG_THRESHOLD"] = str(settings.get("openclip_strong_threshold") or os.environ.get("OPENCLIP_STRONG_THRESHOLD", "0.62"))
-    env["OPENCLIP_STRONG_LOW_CONF_ONLY"] = str(settings.get("openclip_strong_low_conf_only") or os.environ.get("OPENCLIP_STRONG_LOW_CONF_ONLY", "true"))
+    env["OPENCLIP_PRETRAINED"] = settings.get("openclip_pretrained") or os.environ.get(
+        "OPENCLIP_PRETRAINED", "laion2b_s32b_b82k"
+    )
+    env["OPENCLIP_STRONG_MODEL"] = settings.get("openclip_strong_model") or os.environ.get(
+        "OPENCLIP_STRONG_MODEL", "ViT-H-14"
+    )
+    env["OPENCLIP_STRONG_PRETRAINED"] = settings.get("openclip_strong_pretrained") or os.environ.get(
+        "OPENCLIP_STRONG_PRETRAINED", "laion2b_s32b_b79k"
+    )
+    env["OPENCLIP_STRONG_THRESHOLD"] = str(
+        settings.get("openclip_strong_threshold") or os.environ.get("OPENCLIP_STRONG_THRESHOLD", "0.62")
+    )
+    env["OPENCLIP_STRONG_LOW_CONF_ONLY"] = str(
+        settings.get("openclip_strong_low_conf_only") or os.environ.get("OPENCLIP_STRONG_LOW_CONF_ONLY", "true")
+    )
     env["WHISPER_DEVICE"] = whisper
     env["WHISPER_MODEL"] = settings.get("whisper_model") or os.environ.get("WHISPER_MODEL", "medium")
-    env["WHISPER_MODEL_ROOT"] = os.environ.get("WHISPER_MODEL_ROOT", str(Path(os.environ.get("MODEL_ROOT", "/models")) / "whisper"))
-    env["WHISPER_COMPUTE_TYPE"] = settings.get("whisper_compute_type") or os.environ.get("WHISPER_COMPUTE_TYPE", "int8")
+    env["WHISPER_MODEL_ROOT"] = os.environ.get(
+        "WHISPER_MODEL_ROOT", str(Path(os.environ.get("MODEL_ROOT", "/models")) / "whisper")
+    )
+    env["WHISPER_COMPUTE_TYPE"] = settings.get("whisper_compute_type") or os.environ.get(
+        "WHISPER_COMPUTE_TYPE", "int8"
+    )
     env["WHISPER_BEAM_SIZE"] = str(settings.get("whisper_beam_size") or os.environ.get("WHISPER_BEAM_SIZE", "5"))
     env["WHISPER_LANGUAGE"] = settings.get("whisper_language") or os.environ.get("WHISPER_LANGUAGE", "")
-    env["WHISPER_INITIAL_PROMPT"] = settings.get("whisper_initial_prompt") or os.environ.get("WHISPER_INITIAL_PROMPT", "")
+    env["WHISPER_INITIAL_PROMPT"] = settings.get("whisper_initial_prompt") or os.environ.get(
+        "WHISPER_INITIAL_PROMPT", ""
+    )
     env["WHISPER_STABLE_TIMESTAMPS"] = os.environ.get("WHISPER_STABLE_TIMESTAMPS", "true")
     env["ASR_ENGINE"] = asr_engine
     env["TRANSCRIPT_ENGINE"] = transcript_engine
-    env["SUBTITLE_MAX_CHARS"] = str(settings.get("subtitle_max_chars") or os.environ.get("SUBTITLE_MAX_CHARS", "24"))
-    env["SUBTITLE_MAX_SECONDS"] = str(settings.get("subtitle_max_seconds") or os.environ.get("SUBTITLE_MAX_SECONDS", "7.0"))
-    env["SUBTITLE_MIN_SECONDS"] = str(settings.get("subtitle_min_seconds") or os.environ.get("SUBTITLE_MIN_SECONDS", "0.8"))
+    env["SUBTITLE_MAX_CHARS"] = str(
+        settings.get("subtitle_max_chars") or os.environ.get("SUBTITLE_MAX_CHARS", "24")
+    )
+    env["SUBTITLE_MAX_SECONDS"] = str(
+        settings.get("subtitle_max_seconds") or os.environ.get("SUBTITLE_MAX_SECONDS", "7.0")
+    )
+    env["SUBTITLE_MIN_SECONDS"] = str(
+        settings.get("subtitle_min_seconds") or os.environ.get("SUBTITLE_MIN_SECONDS", "0.8")
+    )
     env["SUBTITLE_MAX_GAP"] = str(settings.get("subtitle_max_gap") or os.environ.get("SUBTITLE_MAX_GAP", "0.8"))
     env["WHISPER_VAD_THRESHOLD"] = os.environ.get("WHISPER_VAD_THRESHOLD", "0.5")
     env["WHISPER_MIN_SILENCE_MS"] = os.environ.get("WHISPER_MIN_SILENCE_MS", "500")
@@ -265,22 +349,45 @@ def hardware_env(settings: dict) -> dict[str, str]:
     env["WHISPER_LOG_PROB_THRESHOLD"] = os.environ.get("WHISPER_LOG_PROB_THRESHOLD", "-1.0")
     env["WHISPER_COMPRESSION_RATIO_THRESHOLD"] = os.environ.get("WHISPER_COMPRESSION_RATIO_THRESHOLD", "2.4")
     env["AUDIO_TAG_MODE"] = audio_tag_mode
-    env["AUDIO_TAG_SAMPLE_SECONDS"] = str(settings.get("audio_tag_sample_seconds") or os.environ.get("AUDIO_TAG_SAMPLE_SECONDS", "30"))
-    env["GENERATE_TIMED_SUBTITLES"] = str(settings.get("generate_timed_subtitles") or os.environ.get("GENERATE_TIMED_SUBTITLES", "true"))
-    env["SENSEVOICE_GGUF_BIN"] = settings.get("sensevoice_gguf_bin") or os.environ.get("SENSEVOICE_GGUF_BIN", "llama-sensevoice")
-    env["SENSEVOICE_GGUF_MODEL"] = settings.get("sensevoice_gguf_model") or os.environ.get("SENSEVOICE_GGUF_MODEL", "/models/sensevoice/SenseVoiceSmall.gguf")
+    env["AUDIO_TAG_SAMPLE_SECONDS"] = str(
+        settings.get("audio_tag_sample_seconds") or os.environ.get("AUDIO_TAG_SAMPLE_SECONDS", "30")
+    )
+    env["GENERATE_TIMED_SUBTITLES"] = str(
+        settings.get("generate_timed_subtitles") or os.environ.get("GENERATE_TIMED_SUBTITLES", "true")
+    )
+    env["SENSEVOICE_GGUF_BIN"] = settings.get("sensevoice_gguf_bin") or os.environ.get(
+        "SENSEVOICE_GGUF_BIN", "llama-sensevoice"
+    )
+    env["SENSEVOICE_GGUF_MODEL"] = settings.get("sensevoice_gguf_model") or os.environ.get(
+        "SENSEVOICE_GGUF_MODEL", "/models/sensevoice/SenseVoiceSmall.gguf"
+    )
     if settings.get("sensevoice_gguf_command") or os.environ.get("SENSEVOICE_GGUF_COMMAND"):
-        env["SENSEVOICE_GGUF_COMMAND"] = settings.get("sensevoice_gguf_command") or os.environ.get("SENSEVOICE_GGUF_COMMAND", "")
+        env["SENSEVOICE_GGUF_COMMAND"] = settings.get("sensevoice_gguf_command") or os.environ.get(
+            "SENSEVOICE_GGUF_COMMAND", ""
+        )
     env["FRAME_WORKERS"] = str(settings.get("frame_workers") or os.environ.get("FRAME_WORKERS", "1"))
-    env["FRAME_CHECKPOINT_EVERY"] = str(settings.get("frame_checkpoint_every") or os.environ.get("FRAME_CHECKPOINT_EVERY", "100"))
-    env["TRANSCRIBE_MAX_SECONDS"] = str(settings.get("transcribe_max_seconds") or os.environ.get("TRANSCRIBE_MAX_SECONDS", "0"))
+    env["FRAME_CHECKPOINT_EVERY"] = str(
+        settings.get("frame_checkpoint_every") or os.environ.get("FRAME_CHECKPOINT_EVERY", "100")
+    )
+    env["TRANSCRIBE_MAX_SECONDS"] = str(
+        settings.get("transcribe_max_seconds") or os.environ.get("TRANSCRIBE_MAX_SECONDS", "0")
+    )
     return env
 
 
 def update_job_progress(job_id: int, **values) -> None:
     allowed = {
-        "stage", "current_item", "processed", "total", "success_count", "failed_count",
-        "skipped_count", "progress", "message", "stdout", "stderr",
+        "stage",
+        "current_item",
+        "processed",
+        "total",
+        "success_count",
+        "failed_count",
+        "skipped_count",
+        "progress",
+        "message",
+        "stdout",
+        "stderr",
     }
     fields = []
     params = []
@@ -317,7 +424,12 @@ def apply_dynamic_step_args(step: list[str], settings: dict) -> list[str]:
         if "--workers" not in out:
             out.extend(["--workers", str(settings.get("frame_workers") or os.environ.get("FRAME_WORKERS", "1"))])
         if "--checkpoint-every" not in out:
-            out.extend(["--checkpoint-every", str(settings.get("frame_checkpoint_every") or os.environ.get("FRAME_CHECKPOINT_EVERY", "100"))])
+            out.extend(
+                [
+                    "--checkpoint-every",
+                    str(settings.get("frame_checkpoint_every") or os.environ.get("FRAME_CHECKPOINT_EVERY", "100")),
+                ]
+            )
         frames = str(settings.get("frames_per_video") or os.environ.get("FRAMES_PER_VIDEO", "3"))
         if "--frames" not in out:
             out.extend(["--frames", frames])
@@ -396,7 +508,9 @@ def run_external_step(job_id: int, step_args: list[str], env: dict, stage: str) 
             active_process = None
             return 130, "\n".join(stdout_lines), "cancelled"
         if time.time() - last_heartbeat > 5:
-            update_job_progress(job_id, stage=stage, message=f"{stage} running", stdout="\n".join(stdout_lines)[-20000:])
+            update_job_progress(
+                job_id, stage=stage, message=f"{stage} running", stdout="\n".join(stdout_lines)[-20000:]
+            )
             last_heartbeat = time.time()
         time.sleep(0.05)
     returncode = proc.wait()
@@ -535,9 +649,16 @@ def run_job(job_id: int, command: str, options: dict | None = None) -> None:
     settings = get_settings()
     media_root, output_root, source_dirs = configured_roots(settings)
     steps = plan_for(command)
+    if not command.startswith("model-pull-"):
+        from .sources import check_library
+
+        with connect() as conn:
+            count = conn.execute("SELECT COUNT(*) FROM media_items WHERE root=?", (output_root,)).fetchone()[0]
+        if count or settings.get(f"library_id:{output_root}"):
+            check_library(Path(output_root), count)
     with connect() as conn:
         record = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
-    if record["roots_json"] and json.loads(record["roots_json"]) != [media_root,output_root,source_dirs]:
+    if record["roots_json"] and json.loads(record["roots_json"]) != [media_root, output_root, source_dirs]:
         raise RuntimeError("Library configuration changed after enqueue")
     if record["plan_json"] and json.loads(record["plan_json"]) != steps:
         raise RuntimeError("Workflow changed after enqueue")
@@ -550,19 +671,46 @@ def run_job(job_id: int, command: str, options: dict | None = None) -> None:
     except OSError:
         pass
     managed_env = {
-        key: value for key, value in env.items()
-        if key in {
-            "COMPUTE_DEVICE", "FFMPEG_HWACCEL", "FACE_PROVIDERS", "OPENVINO_DEVICE",
-            "OPENCLIP_MODEL", "OPENCLIP_PRETRAINED", "OPENCLIP_STRONG_MODEL",
-            "OPENCLIP_STRONG_PRETRAINED", "OPENCLIP_STRONG_THRESHOLD", "OPENCLIP_STRONG_LOW_CONF_ONLY",
-            "WHISPER_DEVICE", "WHISPER_MODEL", "WHISPER_MODEL_ROOT", "WHISPER_COMPUTE_TYPE", "WHISPER_BEAM_SIZE",
-            "WHISPER_LANGUAGE", "WHISPER_INITIAL_PROMPT", "WHISPER_STABLE_TIMESTAMPS",
-            "WHISPER_VAD_THRESHOLD", "WHISPER_MIN_SILENCE_MS", "WHISPER_NO_SPEECH_THRESHOLD",
-            "WHISPER_LOG_PROB_THRESHOLD", "WHISPER_COMPRESSION_RATIO_THRESHOLD",
-            "ASR_ENGINE", "TRANSCRIPT_ENGINE", "SUBTITLE_MAX_CHARS", "SUBTITLE_MAX_SECONDS",
-            "SUBTITLE_MIN_SECONDS", "SUBTITLE_MAX_GAP",
-            "AUDIO_TAG_MODE", "AUDIO_TAG_SAMPLE_SECONDS", "SENSEVOICE_GGUF_BIN",
-            "SENSEVOICE_GGUF_MODEL", "SENSEVOICE_GGUF_COMMAND", "TRANSCRIBE_MAX_SECONDS", "GENERATE_TIMED_SUBTITLES",
+        key: value
+        for key, value in env.items()
+        if key
+        in {
+            "COMPUTE_DEVICE",
+            "FFMPEG_HWACCEL",
+            "FACE_PROVIDERS",
+            "OPENVINO_DEVICE",
+            "OPENCLIP_MODEL",
+            "OPENCLIP_PRETRAINED",
+            "OPENCLIP_STRONG_MODEL",
+            "OPENCLIP_STRONG_PRETRAINED",
+            "OPENCLIP_STRONG_THRESHOLD",
+            "OPENCLIP_STRONG_LOW_CONF_ONLY",
+            "WHISPER_DEVICE",
+            "WHISPER_MODEL",
+            "WHISPER_MODEL_ROOT",
+            "WHISPER_COMPUTE_TYPE",
+            "WHISPER_BEAM_SIZE",
+            "WHISPER_LANGUAGE",
+            "WHISPER_INITIAL_PROMPT",
+            "WHISPER_STABLE_TIMESTAMPS",
+            "WHISPER_VAD_THRESHOLD",
+            "WHISPER_MIN_SILENCE_MS",
+            "WHISPER_NO_SPEECH_THRESHOLD",
+            "WHISPER_LOG_PROB_THRESHOLD",
+            "WHISPER_COMPRESSION_RATIO_THRESHOLD",
+            "ASR_ENGINE",
+            "TRANSCRIPT_ENGINE",
+            "SUBTITLE_MAX_CHARS",
+            "SUBTITLE_MAX_SECONDS",
+            "SUBTITLE_MIN_SECONDS",
+            "SUBTITLE_MAX_GAP",
+            "AUDIO_TAG_MODE",
+            "AUDIO_TAG_SAMPLE_SECONDS",
+            "SENSEVOICE_GGUF_BIN",
+            "SENSEVOICE_GGUF_MODEL",
+            "SENSEVOICE_GGUF_COMMAND",
+            "TRANSCRIBE_MAX_SECONDS",
+            "GENERATE_TIMED_SUBTITLES",
         }
     }
     managed_env["TGMM_CANCEL_FILE"] = str(cancel)
@@ -572,25 +720,39 @@ def run_job(job_id: int, command: str, options: dict | None = None) -> None:
         base_args.extend(["--source-dirs", source_dirs])
     with connect() as conn:
         message = " && ".join(
-            "index-metadata" if step == ["__metadata_index__"] else
-            (
+            "index-metadata"
+            if step == ["__metadata_index__"]
+            else (
                 f"metadata-backfill --limit {job_options['limit']}"
                 if step == ["__metadata_backfill__"] and job_options.get("limit")
                 else "metadata-backfill"
-            ) if step == ["__metadata_backfill__"] else
-            "hash-backfill" if step == ["__hash_backfill__"] else
-            "repair-thumbnails" if step == ["__thumbnail_repair__"] else
-            "index-vision" if step == ["__vision_index__"] else
-            "train-vision-calibrator" if step == ["__vision_calibrator_train__"] else
-            "quality-gate" if step == ["__quality_gate__"] else
-            "index-similarity" if step == ["__similarity_index__"] else
-            "transcribe-sample" if step == ["__transcribe_sample__"] else
-            "transcribe" if step == ["__transcribe__"] else
-            f"model-pull {step[1]}" if step and step[0] == "__model_pull__" else
-            " ".join([*base_args, *step])
+            )
+            if step == ["__metadata_backfill__"]
+            else "hash-backfill"
+            if step == ["__hash_backfill__"]
+            else "repair-thumbnails"
+            if step == ["__thumbnail_repair__"]
+            else "index-vision"
+            if step == ["__vision_index__"]
+            else "train-vision-calibrator"
+            if step == ["__vision_calibrator_train__"]
+            else "quality-gate"
+            if step == ["__quality_gate__"]
+            else "index-similarity"
+            if step == ["__similarity_index__"]
+            else "transcribe-sample"
+            if step == ["__transcribe_sample__"]
+            else "transcribe"
+            if step == ["__transcribe__"]
+            else f"model-pull {step[1]}"
+            if step and step[0] == "__model_pull__"
+            else " ".join([*base_args, *step])
             for step in steps
         )
-        conn.execute("UPDATE jobs SET status='running', started_at=CURRENT_TIMESTAMP, message=? WHERE id=?", (message, job_id))
+        conn.execute(
+            "UPDATE jobs SET status='running', started_at=CURRENT_TIMESTAMP, message=? WHERE id=?",
+            (message, job_id),
+        )
     try:
         stdout_parts = []
         stderr_parts = []
@@ -604,12 +766,21 @@ def run_job(job_id: int, command: str, options: dict | None = None) -> None:
                 returncode = 130
                 break
             stage = step_stage(step)
-            update_job_progress(job_id, stage=stage, progress=int((index - 1) / max(1, total_steps) * 100), message=f"{stage} ({index}/{total_steps})")
+            update_job_progress(
+                job_id,
+                stage=stage,
+                progress=int((index - 1) / max(1, total_steps) * 100),
+                message=f"{stage} ({index}/{total_steps})",
+            )
             if step == ["__metadata_index__"]:
                 result, captured = run_internal_with_progress(
                     job_id,
                     "index-metadata",
-                    lambda: rebuild_metadata_index(Path(output_root), progress=metadata_progress_printer, cancel_check=lambda: is_cancel_requested(job_id)),
+                    lambda: rebuild_metadata_index(
+                        Path(output_root),
+                        progress=metadata_progress_printer,
+                        cancel_check=lambda: is_cancel_requested(job_id),
+                    ),
                     "index-metadata running",
                 )
                 stdout_parts.append(f"$ index-metadata\n{captured}\n{result}")
@@ -640,7 +811,11 @@ def run_job(job_id: int, command: str, options: dict | None = None) -> None:
                 result, captured = run_internal_with_progress(
                     job_id,
                     "hash-backfill",
-                    lambda: backfill_media_hashes(Path(output_root), progress=metadata_progress_printer, cancel_check=lambda: is_cancel_requested(job_id)),
+                    lambda: backfill_media_hashes(
+                        Path(output_root),
+                        progress=metadata_progress_printer,
+                        cancel_check=lambda: is_cancel_requested(job_id),
+                    ),
                     "hash backfill running",
                 )
                 stdout_parts.append(f"$ hash-backfill\n{captured}\n{result}")
@@ -655,7 +830,11 @@ def run_job(job_id: int, command: str, options: dict | None = None) -> None:
                 result, captured = run_internal_with_progress(
                     job_id,
                     "thumbnail-repair",
-                    lambda: repair_thumbnail_cache(Path(output_root), progress=metadata_progress_printer, cancel_check=lambda: is_cancel_requested(job_id)),
+                    lambda: repair_thumbnail_cache(
+                        Path(output_root),
+                        progress=metadata_progress_printer,
+                        cancel_check=lambda: is_cancel_requested(job_id),
+                    ),
                     "thumbnail repair running",
                 )
                 stdout_parts.append(f"$ repair-thumbnails\n{captured}\n{result}")
@@ -675,7 +854,12 @@ def run_job(job_id: int, command: str, options: dict | None = None) -> None:
                 result, captured = run_internal_with_progress(
                     job_id,
                     "index-semantic",
-                    lambda: rebuild_semantic_index(Path(output_root), progress=metadata_progress_printer, cancel_check=lambda: is_cancel_requested(job_id), mode="all"),
+                    lambda: rebuild_semantic_index(
+                        Path(output_root),
+                        progress=metadata_progress_printer,
+                        cancel_check=lambda: is_cancel_requested(job_id),
+                        mode="all",
+                    ),
                     "semantic index running",
                 )
                 stdout_parts.append(f"$ index-semantic\n{captured}\n{result}")
@@ -684,7 +868,12 @@ def run_job(job_id: int, command: str, options: dict | None = None) -> None:
                 result, captured = run_internal_with_progress(
                     job_id,
                     "index-semantic-text",
-                    lambda: rebuild_semantic_index(Path(output_root), progress=metadata_progress_printer, cancel_check=lambda: is_cancel_requested(job_id), mode="text"),
+                    lambda: rebuild_semantic_index(
+                        Path(output_root),
+                        progress=metadata_progress_printer,
+                        cancel_check=lambda: is_cancel_requested(job_id),
+                        mode="text",
+                    ),
                     "semantic text index running",
                 )
                 stdout_parts.append(f"$ index-semantic-text\n{captured}\n{result}")
@@ -693,19 +882,24 @@ def run_job(job_id: int, command: str, options: dict | None = None) -> None:
                 result, captured = run_internal_with_progress(
                     job_id,
                     "index-semantic-vision",
-                    lambda: rebuild_semantic_index(Path(output_root), progress=metadata_progress_printer, cancel_check=lambda: is_cancel_requested(job_id), mode="vision"),
+                    lambda: rebuild_semantic_index(
+                        Path(output_root),
+                        progress=metadata_progress_printer,
+                        cancel_check=lambda: is_cancel_requested(job_id),
+                        mode="vision",
+                    ),
                     "semantic vision index running",
                 )
                 stdout_parts.append(f"$ index-semantic-vision\n{captured}\n{result}")
                 returncode = 130 if result.get("cancelled") else (0 if result.get("ok") else 1)
             elif step == ["__diagnose_search__"]:
-                from .metadata import media_index_diagnostics
+                from .diagnostics import media_index_diagnostics
 
                 result = media_index_diagnostics(Path(output_root))
                 stdout_parts.append(f"$ diagnose-search\n{json.dumps(result, ensure_ascii=False)[:6000]}")
                 returncode = 0
             elif step == ["__quality_gate__"]:
-                from .metadata import media_index_diagnostics
+                from .diagnostics import media_index_diagnostics
 
                 result = media_index_diagnostics(Path(output_root))
                 gate_result = assess_quality_gate(result)
@@ -714,22 +908,37 @@ def run_job(job_id: int, command: str, options: dict | None = None) -> None:
                     gate_result["ok"] = False
                 stdout_parts.append(f"$ quality-gate\n{json.dumps(gate_result, ensure_ascii=False)}")
                 if gate_result["warnings"]:
-                    stderr_parts.append("quality gate warnings:\n" + "\n".join(f"- {warning}" for warning in gate_result["warnings"]))
+                    stderr_parts.append(
+                        "quality gate warnings:\n"
+                        + "\n".join(f"- {warning}" for warning in gate_result["warnings"])
+                    )
                     returncode = 2
             elif step == ["__transcribe_sample__"]:
                 update_job_progress(job_id, stage="transcribe", message="transcribe sample running")
-                result, captured = run_internal_with_progress(job_id, "transcribe", lambda: transcribe_videos(Path(output_root), limit=5), "transcribe sample still running")
+                result, captured = run_internal_with_progress(
+                    job_id,
+                    "transcribe",
+                    lambda: transcribe_videos(Path(output_root), limit=5),
+                    "transcribe sample still running",
+                )
                 stdout_parts.append(f"$ transcribe-sample\n{captured}\n{result}")
                 if result.get("cancelled"):
                     returncode = 130
                 elif result.get("partial"):
-                    job_warnings.append(f"transcription sample completed with {int(result.get('failed') or 0)} failures")
+                    job_warnings.append(
+                        f"transcription sample completed with {int(result.get('failed') or 0)} failures"
+                    )
                     returncode = 0
                 else:
                     returncode = 0 if result.get("ok") else 1
             elif step == ["__transcribe__"]:
                 update_job_progress(job_id, stage="transcribe", message="full transcribe running")
-                result, captured = run_internal_with_progress(job_id, "transcribe", lambda: transcribe_videos(Path(output_root), limit=None), "full transcribe still running")
+                result, captured = run_internal_with_progress(
+                    job_id,
+                    "transcribe",
+                    lambda: transcribe_videos(Path(output_root), limit=None),
+                    "full transcribe still running",
+                )
                 stdout_parts.append(f"$ transcribe\n{captured}\n{result}")
                 if result.get("cancelled"):
                     returncode = 130
@@ -742,7 +951,12 @@ def run_job(job_id: int, command: str, options: dict | None = None) -> None:
                 model_id = step[1]
                 update_job_progress(job_id, stage="model-download", message=f"pulling {model_id}")
                 os.environ["TGMM_CANCEL_FILE"] = str(cancel_file(job_id))
-                result, captured = run_internal_with_progress(job_id, "model-download", lambda: pull_model(model_id), f"pulling {model_id}; third-party download may report only when finished")
+                result, captured = run_internal_with_progress(
+                    job_id,
+                    "model-download",
+                    lambda: pull_model(model_id),
+                    f"pulling {model_id}; third-party download may report only when finished",
+                )
                 stdout_parts.append(f"$ model-pull {model_id}\n{captured}\n{result}")
                 returncode = 130 if result.get("cancelled") else (0 if result.get("ok") else 1)
             else:
@@ -765,9 +979,21 @@ def run_job(job_id: int, command: str, options: dict | None = None) -> None:
                 returncode = 130
                 break
             with connect() as conn:
-                conn.execute("UPDATE jobs SET checkpoint=?,warnings_json=? WHERE id=?",
-                             (index,json.dumps(job_warnings),job_id))
-        status = "warning" if returncode == 0 and job_warnings else "done" if returncode == 0 else ("warning" if returncode == 2 else "cancelled" if returncode == 130 else "failed")
+                conn.execute(
+                    "UPDATE jobs SET checkpoint=?,warnings_json=? WHERE id=?",
+                    (index, json.dumps(job_warnings), job_id),
+                )
+        if returncode in (0, 2):
+            from .fulltext import refresh
+
+            refresh(lambda: is_cancel_requested(job_id))
+        status = (
+            "warning"
+            if returncode == 0 and job_warnings
+            else "done"
+            if returncode == 0
+            else ("warning" if returncode == 2 else "cancelled" if returncode == 130 else "failed")
+        )
         with connect() as conn:
             if status in {"done", "warning"}:
                 conn.execute(
@@ -783,7 +1009,13 @@ def run_job(job_id: int, command: str, options: dict | None = None) -> None:
             else:
                 conn.execute(
                     "UPDATE jobs SET status=?, finished_at=CURRENT_TIMESTAMP, stdout=?, stderr=?, message=?, heartbeat_at=CURRENT_TIMESTAMP WHERE id=?",
-                    (status, "\n".join(stdout_parts)[-20000:], "\n".join(stderr_parts)[-20000:], f"exit {returncode}", job_id),
+                    (
+                        status,
+                        "\n".join(stdout_parts)[-20000:],
+                        "\n".join(stderr_parts)[-20000:],
+                        f"exit {returncode}",
+                        job_id,
+                    ),
                 )
     except Exception as exc:
         with connect() as conn:

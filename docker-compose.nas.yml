@@ -1,13 +1,11 @@
 x-runtime: &runtime
-  image: ${TG_MEDIA_MANAGER_IMAGE:-bsakuramiku/tg-media-manager:clip-amd64}
+  image: ${TG_MEDIA_MANAGER_IMAGE:-tg-media-manager:2.0.0-amd64}
   platform: linux/amd64
 
   restart: unless-stopped
 
   init: true
-  # Defaults to root for compatibility with the existing NAS share and iGPU.
-  # Set PUID/PGID to a NAS account after verifying /media, /data, /models and
-  # /dev/dri/renderD128 are writable/readable by that account.
+  # 切换运行用户前检查媒体、数据库、模型目录和显卡设备的权限
   user: "${PUID:-0}:${PGID:-0}"
   stop_grace_period: 2m
   security_opt:

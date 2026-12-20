@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Callable
 
 from .db import connect, init_db
-from .metadata import output_root, safe_relative
+from .sources import output_root, safe_relative
 
 try:
     from PIL import Image, ImageOps

@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from backend.app import db, metadata
+from backend.app import db, metadata, search, speech
 
 
 class TemporaryDatabaseTestCase(unittest.TestCase):
@@ -41,7 +41,16 @@ class TemporaryDatabaseTestCase(unittest.TestCase):
                 INSERT INTO media_items (path, root, relative_path, filename, ext, media_type, size_bytes, mtime)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (str(path), str(root), str(path.relative_to(root)), path.name, path.suffix, media_type, path.stat().st_size, path.stat().st_mtime),
+                (
+                    str(path),
+                    str(root),
+                    str(path.relative_to(root)),
+                    path.name,
+                    path.suffix,
+                    media_type,
+                    path.stat().st_size,
+                    path.stat().st_mtime,
+                ),
             )
             return int(conn.execute("SELECT id FROM media_items WHERE path=?", (str(path),)).fetchone()["id"])
 
@@ -59,7 +68,7 @@ class SemanticBackendTests(TemporaryDatabaseTestCase):
         self.assertEqual(duration["max_duration"], 30.0)
 
     def test_short_explicit_multi_facet_query_becomes_strict_and(self) -> None:
-        with patch.object(metadata, "bge_intent_matches", return_value=[]):
+        with patch.object(search, "bge_intent_matches", return_value=[]):
             understood = metadata.understand_search_query("白丝学生口交")
             alternatives = metadata.understand_search_query("白丝学生或者口交")
         self.assertEqual(understood["provider"], "local-ontology-v2")
@@ -67,7 +76,7 @@ class SemanticBackendTests(TemporaryDatabaseTestCase):
         self.assertEqual(alternatives["intent"]["must"], [])
 
     def test_colloquial_content_and_clothing_phrases_map_to_strict_intent(self) -> None:
-        with patch.object(metadata, "bge_intent_matches", return_value=[]):
+        with patch.object(search, "bge_intent_matches", return_value=[]):
             understood = metadata.understand_search_query("教室里穿白色长袜的女学生帮男友用嘴服务")
         self.assertEqual(
             understood["intent"]["must"],
@@ -94,14 +103,16 @@ class SemanticBackendTests(TemporaryDatabaseTestCase):
                     (partial_id, len(vector), metadata.pack_vector(vector)),
                 ],
             )
-        with patch.object(metadata, "bge_intent_matches", return_value=[]), patch.object(
-            metadata, "bge_text_vector", return_value=[]
-        ), patch.object(metadata, "openclip_text_vector", return_value=([], "")):
+        with (
+            patch.object(search, "bge_intent_matches", return_value=[]),
+            patch.object(search, "bge_text_vector", return_value=[]),
+            patch.object(search, "openclip_text_vector", return_value=([], "")),
+        ):
             understood = metadata.understand_search_query("白丝学生口交")
-            with patch.object(metadata,"output_root",return_value=root):
+            with patch.object(search, "output_root", return_value=root):
                 result = metadata.semantic_media_search(
-                understood["parsed"]["semantic_query"], intent=understood["intent"], limit=10
-            )
+                    understood["parsed"]["semantic_query"], intent=understood["intent"], limit=10
+                )
         self.assertFalse(result.get("relaxed_must"))
         self.assertEqual([item["id"] for item in result["items"]], [exact_id])
 
@@ -117,14 +128,15 @@ class SemanticBackendTests(TemporaryDatabaseTestCase):
         tokenizer_path = snapshot / "tokenizer.json"
         model_path.write_bytes(b"onnx")
         tokenizer_path.write_text("{}", encoding="utf-8")
-        with patch.object(metadata, "_registry_model_path", return_value=snapshot):
+        with patch.object(search, "_registry_model_path", return_value=snapshot):
             selected_model, selected_tokenizer = metadata.bge_asset_paths()
         self.assertEqual(selected_model, model_path)
         self.assertEqual(selected_tokenizer, tokenizer_path)
 
     def test_bge_kind_is_only_used_when_real_vector_is_returned(self) -> None:
-        with patch.object(metadata, "bge_text_vector", return_value=[0.6, 0.8]), patch.object(
-            metadata, "_load_bge_backend", return_value={"model": "test-bge-onnx"}
+        with (
+            patch.object(search, "bge_text_vector", return_value=[0.6, 0.8]),
+            patch.object(search, "_load_bge_backend", return_value={"model": "test-bge-onnx"}),
         ):
             vector, kind, model = metadata.text_embedding("教室 JK")
         self.assertEqual(vector, [0.6, 0.8])
@@ -132,7 +144,10 @@ class SemanticBackendTests(TemporaryDatabaseTestCase):
         self.assertEqual(model, "test-bge-onnx")
 
     def test_missing_or_failed_bge_is_explicit_hash_fallback(self) -> None:
-        with patch.object(metadata, "bge_text_vector", return_value=[]), patch.object(metadata, "_load_bge_backend", return_value=None):
+        with (
+            patch.object(search, "bge_text_vector", return_value=[]),
+            patch.object(search, "_load_bge_backend", return_value=None),
+        ):
             vector, kind, model = metadata.text_embedding("教室 JK")
             reported_kind, reported_model = metadata.embedding_kind_for_text()
         self.assertEqual(len(vector), 128)
@@ -145,10 +160,15 @@ class SemanticBackendTests(TemporaryDatabaseTestCase):
         photo = root / "教室.jpg"
         photo.write_bytes(b"photo")
         self.insert_media(root, photo, "photo")
-        with patch.object(metadata, "bge_text_vector", return_value=[]), patch.object(metadata, "_load_bge_backend", return_value=None):
+        with (
+            patch.object(search, "bge_text_vector", return_value=[]),
+            patch.object(search, "_load_bge_backend", return_value=None),
+        ):
             result = metadata.rebuild_semantic_index(root, mode="text")
         with db.connect() as conn:
-            row = conn.execute("SELECT kind, model, dim FROM media_embeddings WHERE media_id=(SELECT id FROM media_items LIMIT 1) AND kind IN ('text', 'bge_text')").fetchone()
+            row = conn.execute(
+                "SELECT kind, model, dim FROM media_embeddings WHERE media_id=(SELECT id FROM media_items LIMIT 1) AND kind IN ('text', 'bge_text')"
+            ).fetchone()
         self.assertTrue(result["ok"])
         self.assertEqual((row["kind"], row["model"], row["dim"]), ("text", "local-hash-128", 128))
 
@@ -171,8 +191,9 @@ class SemanticBackendTests(TemporaryDatabaseTestCase):
                     (media_id, "image", vector),
                 ],
             )
-        with patch.object(metadata, "bge_text_vector", return_value=[]), patch.object(
-            metadata, "_load_bge_backend", return_value=None
+        with (
+            patch.object(search, "bge_text_vector", return_value=[]),
+            patch.object(search, "_load_bge_backend", return_value=None),
         ):
             result = metadata.rebuild_semantic_index(root)
         with db.connect() as conn:
@@ -214,8 +235,9 @@ class SemanticBackendTests(TemporaryDatabaseTestCase):
                     (media_id, "subtitle", vector),
                 ],
             )
-        with patch.object(metadata, "bge_text_vector", return_value=[]), patch.object(
-            metadata, "_load_bge_backend", return_value=None
+        with (
+            patch.object(search, "bge_text_vector", return_value=[]),
+            patch.object(search, "_load_bge_backend", return_value=None),
         ):
             metadata.rebuild_semantic_index(root, mode="text")
         with db.connect() as conn:
@@ -270,10 +292,14 @@ class MetadataIndexTests(TemporaryDatabaseTestCase):
         result = metadata.import_vision_outputs(root)
         diagnostics = metadata.media_index_diagnostics(root)
         with db.connect() as conn:
-            tag = conn.execute("SELECT tag, category, source FROM media_tags WHERE category='face_group'").fetchone()
+            tag = conn.execute(
+                "SELECT tag, category, source FROM media_tags WHERE category='face_group'"
+            ).fetchone()
 
         self.assertEqual(result["face_group_tags"], 1)
-        self.assertEqual(dict(tag), {"tag": "FaceGroup_000001", "category": "face_group", "source": "face-cluster"})
+        self.assertEqual(
+            dict(tag), {"tag": "FaceGroup_000001", "category": "face_group", "source": "face-cluster"}
+        )
         self.assertEqual(diagnostics["media"]["face_group_rows"], 1)
         self.assertEqual(diagnostics["media"]["faces"], 1)
 
@@ -346,7 +372,9 @@ class MetadataIndexTests(TemporaryDatabaseTestCase):
 
         metadata.rebuild_metadata_index(root)
         with db.connect() as conn:
-            row = conn.execute("SELECT original_name, sha256, hash8 FROM media_items WHERE id=?", (media_id,)).fetchone()
+            row = conn.execute(
+                "SELECT original_name, sha256, hash8 FROM media_items WHERE id=?", (media_id,)
+            ).fetchone()
         self.assertEqual(row["original_name"], "telegram-original-name.mp4")
         self.assertEqual(row["sha256"], "fullhash")
         self.assertEqual(row["hash8"], "fullhash")
@@ -365,7 +393,9 @@ class MetadataIndexTests(TemporaryDatabaseTestCase):
 
         metadata.rebuild_metadata_index(root)
         with db.connect() as conn:
-            original_name = conn.execute("SELECT original_name FROM media_items WHERE path=?", (str(path),)).fetchone()["original_name"]
+            original_name = conn.execute(
+                "SELECT original_name FROM media_items WHERE path=?", (str(path),)
+            ).fetchone()["original_name"]
         self.assertEqual(original_name, "最开始的文件名.mp4")
 
     def test_cached_clip_vectors_import_without_loading_openclip(self) -> None:
@@ -388,7 +418,9 @@ class MetadataIndexTests(TemporaryDatabaseTestCase):
             encoding="utf-8",
         )
 
-        with patch.object(metadata, "_load_openclip_text_backend", side_effect=AssertionError("vision model must not load")):
+        with patch.object(
+            search, "_load_openclip_text_backend", side_effect=AssertionError("vision model must not load")
+        ):
             result = metadata.import_clip_embeddings(root)
         with db.connect() as conn:
             row = conn.execute("SELECT kind, model, dim FROM media_embeddings").fetchone()
@@ -409,12 +441,15 @@ class MetadataIndexTests(TemporaryDatabaseTestCase):
                 "INSERT INTO media_embeddings (media_id, kind, model, dim, vector, text) VALUES (?, 'clip_image', ?, 2, ?, '')",
                 (media_id, "openclip:ViT-L-14:laion2b_s32b_b82k", metadata.pack_vector([1.0, 0.0])),
             )
-        with patch.object(metadata, "bge_text_vector", return_value=[]), patch.object(
-            metadata,
-            "openclip_text_vector",
-            return_value=([1.0, 0.0], "openclip:ViT-L-14:laion2b_s32b_b82k"),
+        with (
+            patch.object(search, "bge_text_vector", return_value=[]),
+            patch.object(
+                search,
+                "openclip_text_vector",
+                return_value=([1.0, 0.0], "openclip:ViT-L-14:laion2b_s32b_b82k"),
+            ),
         ):
-            with patch.object(metadata,"output_root",return_value=root):
+            with patch.object(search, "output_root", return_value=root):
                 result = metadata.semantic_media_search("室外", limit=10)
         self.assertTrue(result["semantic"])
         self.assertEqual(result["items"][0]["id"], media_id)
@@ -447,7 +482,7 @@ class TranscriptSelectionTests(TemporaryDatabaseTestCase):
         self.assertEqual(selected, {missing_id, invalid_id})
         self.assertTrue(metadata.transcript_needs_timed_rerun('[{"start": 0, "end": 0, "text": "x"}]'))
         self.assertFalse(metadata.transcript_needs_timed_rerun('[{"start": 0, "end": 1, "text": "x"}]'))
-        self.assertFalse(metadata.transcript_needs_timed_rerun('[]', '', 'faster-whisper'))
+        self.assertFalse(metadata.transcript_needs_timed_rerun("[]", "", "faster-whisper"))
 
     def test_failed_transcription_is_deferred_and_new_fingerprint_can_retry(self) -> None:
         root = self.base / "retry-videos"
@@ -572,22 +607,27 @@ class TranscriptSelectionTests(TemporaryDatabaseTestCase):
         video = root / "sample.mp4"
         video.write_bytes(b"video")
         media_id = self.insert_media(root, video, "video")
-        with patch.dict(
-            os.environ,
-            {"TRANSCRIPT_ENGINE": "stable-faster-whisper", "WHISPER_MODEL": "medium"},
-            clear=False,
-        ), patch.object(
-            metadata,
-            "load_faster_whisper_model",
-            side_effect=RuntimeError("runtime missing"),
-        ), patch.object(
-            metadata,
-            "sensevoice_command",
-            return_value=None,
-        ), patch.object(
-            metadata,
-            "funasr_nano_command",
-            return_value=None,
+        with (
+            patch.dict(
+                os.environ,
+                {"TRANSCRIPT_ENGINE": "stable-faster-whisper", "WHISPER_MODEL": "medium"},
+                clear=False,
+            ),
+            patch.object(
+                speech,
+                "load_faster_whisper_model",
+                side_effect=RuntimeError("runtime missing"),
+            ),
+            patch.object(
+                speech,
+                "sensevoice_command",
+                return_value=None,
+            ),
+            patch.object(
+                speech,
+                "funasr_nano_command",
+                return_value=None,
+            ),
         ):
             result = metadata.transcribe_videos(root, limit=1)
 
@@ -622,37 +662,45 @@ class TranscriptSelectionTests(TemporaryDatabaseTestCase):
             "engine": "funasr-nano-onnx",
             "model": "/models/funasr-nano",
         }
-        with patch.dict(
-            os.environ,
-            {
-                "TRANSCRIPT_ENGINE": "funasr-nano-onnx",
-                "GENERATE_TIMED_SUBTITLES": "true",
-            },
-            clear=False,
-        ), patch.object(
-            metadata,
-            "funasr_nano_command",
-            return_value=["funasr"],
-        ), patch.object(
-            metadata,
-            "sensevoice_command",
-            return_value=None,
-        ), patch.object(
-            metadata,
-            "extract_audio_wav",
-            return_value=(True, ""),
-        ), patch.object(
-            metadata,
-            "audio_stream_start_offset",
-            return_value=0.0,
-        ), patch.object(
-            metadata,
-            "transcribe_with_funasr_nano_onnx",
-            return_value=untimed_result,
-        ), patch.object(
-            metadata,
-            "load_faster_whisper_model",
-            side_effect=RuntimeError("timing fallback unavailable"),
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "TRANSCRIPT_ENGINE": "funasr-nano-onnx",
+                    "GENERATE_TIMED_SUBTITLES": "true",
+                },
+                clear=False,
+            ),
+            patch.object(
+                speech,
+                "funasr_nano_command",
+                return_value=["funasr"],
+            ),
+            patch.object(
+                speech,
+                "sensevoice_command",
+                return_value=None,
+            ),
+            patch.object(
+                speech,
+                "extract_audio_wav",
+                return_value=(True, ""),
+            ),
+            patch.object(
+                speech,
+                "audio_stream_start_offset",
+                return_value=0.0,
+            ),
+            patch.object(
+                speech,
+                "transcribe_with_funasr_nano_onnx",
+                return_value=untimed_result,
+            ),
+            patch.object(
+                speech,
+                "load_faster_whisper_model",
+                side_effect=RuntimeError("timing fallback unavailable"),
+            ),
         ):
             result = metadata.transcribe_videos(root, limit=1)
             deferred_candidates = metadata.transcription_candidates(root)
@@ -704,10 +752,11 @@ class SchemaMigrationTests(unittest.TestCase):
                         row["name"] for row in migrated.execute("PRAGMA table_info(media_transcripts)")
                     }
                     transcription_state_columns = {
-                        row["name"]
-                        for row in migrated.execute("PRAGMA table_info(media_transcription_state)")
+                        row["name"] for row in migrated.execute("PRAGMA table_info(media_transcription_state)")
                     }
-                    version = migrated.execute("SELECT version FROM schema_version WHERE id=1").fetchone()["version"]
+                    version = migrated.execute("SELECT version FROM schema_version WHERE id=1").fetchone()[
+                        "version"
+                    ]
             self.assertIn("heartbeat_at", jobs_columns)
             self.assertIn("finished_at", jobs_columns)
             self.assertIn("sha256", media_columns)

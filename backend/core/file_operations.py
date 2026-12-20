@@ -1,4 +1,5 @@
 """Durable, no-clobber moves. Uncertain outcomes always require reconciliation."""
+
 from __future__ import annotations
 
 import errno
@@ -34,6 +35,7 @@ def checked(root: Path, path: Path) -> Path:
 def journal(root: Path):
     if os.environ.get("APP_DB"):
         from backend.app import db
+
         db.init_db()
         conn = db.connect()
     else:
@@ -90,29 +92,62 @@ def finalize(conn, row):
         if row["media_id"] is not None:
             mid = row["media_id"]
             deleted = row["kind"] == "delete"
-            state = "deleted" if deleted else ("review" if rel.startswith("_REVIEW/NeedsManualCheck/") else "normal")
-            updated = conn.execute("""
+            state = (
+                "deleted" if deleted else ("review" if rel.startswith("_REVIEW/NeedsManualCheck/") else "normal")
+            )
+            updated = conn.execute(
+                """
                 UPDATE media_items SET path=?, root=?, relative_path=?, normalized_path=?,
                     filename=?, sha256=?, missing_since=NULL, updated_at=CURRENT_TIMESTAMP,
                     risk_state=CASE WHEN risk_state='review' AND ?='normal' THEN 'review' ELSE ? END
                 WHERE id=? AND path=?
-            """, (str(dst), row["destination_root"], rel, rel, dst.name, row["sha256"], state, state, mid, row["src"]))
+            """,
+                (
+                    str(dst),
+                    row["destination_root"],
+                    rel,
+                    rel,
+                    dst.name,
+                    row["sha256"],
+                    state,
+                    state,
+                    mid,
+                    row["src"],
+                ),
+            )
             if updated.rowcount != 1:
                 raise RuntimeError("Media changed during operation")
             if deleted:
-                conn.execute("""INSERT OR REPLACE INTO media_tags(media_id,tag,category,source,state)
-                    VALUES (?, 'Deleted','system','manual','confirmed')""", (mid,))
+                conn.execute(
+                    """INSERT OR REPLACE INTO media_tags(media_id,tag,category,source,state)
+                    VALUES (?, 'Deleted','system','manual','confirmed')""",
+                    (mid,),
+                )
             elif row["reverse_of"]:
-                conn.execute("DELETE FROM media_tags WHERE media_id=? AND tag='Deleted' AND source='manual'", (mid,))
-            conn.execute("INSERT INTO media_operations(media_id,operation,detail) VALUES(?,?,?)",
-                         (mid,row["kind"],rel))
+                conn.execute(
+                    "DELETE FROM media_tags WHERE media_id=? AND tag='Deleted' AND source='manual'", (mid,)
+                )
+            conn.execute(
+                "INSERT INTO media_operations(media_id,operation,detail) VALUES(?,?,?)", (mid, row["kind"], rel)
+            )
         conn.execute("UPDATE file_moves SET state='done' WHERE id=?", (row["id"],))
         if row["reverse_of"]:
             conn.execute("UPDATE file_moves SET state='reversed' WHERE id=?", (row["reverse_of"],))
 
 
-def move(root, src, dst, *, batch, source_root=None, destination_root=None, kind="move",
-         reverse_of=None, expected=None, media_id=None):
+def move(
+    root,
+    src,
+    dst,
+    *,
+    batch,
+    source_root=None,
+    destination_root=None,
+    kind="move",
+    reverse_of=None,
+    expected=None,
+    media_id=None,
+):
     source_root = (source_root or root).resolve(strict=True)
     destination_root = (destination_root or root).resolve(strict=True)
     src = checked(source_root, src)
@@ -125,8 +160,14 @@ def move(root, src, dst, *, batch, source_root=None, destination_root=None, kind
     with journal(root) as conn:
         with conn:
             conn.execute("BEGIN IMMEDIATE")
+            if conn.execute(
+                "SELECT 1 FROM file_moves WHERE state='pending' AND library=? LIMIT 1", (str(root.resolve()),)
+            ).fetchone():
+                raise RuntimeError("Resolve unfinished moves before starting a new operation")
             if os.environ.get("APP_DB"):
-                item = conn.execute("SELECT id,sha256,risk_state FROM media_items WHERE path=?", (str(src),)).fetchone()
+                item = conn.execute(
+                    "SELECT id,sha256,risk_state FROM media_items WHERE path=?", (str(src),)
+                ).fetchone()
                 if media_id is not None and (not item or item["id"] != media_id):
                     raise ValueError("Media identity changed")
                 if item and item["sha256"] and item["sha256"] != value:
@@ -136,29 +177,45 @@ def move(root, src, dst, *, batch, source_root=None, destination_root=None, kind
                 if conn.execute("SELECT 1 FROM media_items WHERE path=?", (str(dst),)).fetchone():
                     raise FileExistsError("Destination already indexed")
                 media_id = item["id"] if item else None
-            key = conn.execute("""INSERT INTO file_moves
+            key = conn.execute(
+                """INSERT INTO file_moves
                 (batch,library,source_root,destination_root,src,dst,sha256,kind,state,media_id,reverse_of)
                 VALUES(?,?,?,?,?,?,?,?,'pending',?,?)""",
-                (batch,str(root.resolve()),str(source_root),str(destination_root),str(src),str(dst),
-                 value,kind,media_id,reverse_of)).lastrowid
+                (
+                    batch,
+                    str(root.resolve()),
+                    str(source_root),
+                    str(destination_root),
+                    str(src),
+                    str(dst),
+                    value,
+                    kind,
+                    media_id,
+                    reverse_of,
+                ),
+            ).lastrowid
         row = conn.execute("SELECT * FROM file_moves WHERE id=?", (key,)).fetchone()
-        dst.parent.mkdir(parents=True,exist_ok=True)
-        transfer(src,dst,value)
-        finalize(conn,row)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        transfer(src, dst, value)
+        finalize(conn, row)
     return key
 
 
 def reconcile(root, *, source_root=None):
     """Called under the library writer lock. Ambiguous copies are left untouched."""
     with journal(root) as conn:
-        rows = conn.execute("SELECT * FROM file_moves WHERE library=? AND state='pending'", (str(root.resolve()),)).fetchall()
+        rows = conn.execute(
+            "SELECT * FROM file_moves WHERE library=? AND state='pending'", (str(root.resolve()),)
+        ).fetchall()
         for row in rows:
             src, dst = validate_paths(root, source_root, row)
             if not src.exists() and dst.is_file() and digest(dst) == row["sha256"]:
-                finalize(conn,row)
+                finalize(conn, row)
             elif src.is_file() and not dst.exists() and digest(src) == row["sha256"]:
                 with conn:
-                    conn.execute("UPDATE file_moves SET state='cancelled', reverse_of=NULL WHERE id=?", (row["id"],))
+                    conn.execute(
+                        "UPDATE file_moves SET state='cancelled', reverse_of=NULL WHERE id=?", (row["id"],)
+                    )
             else:
                 raise RuntimeError(f"Ambiguous file operation #{row['id']}; inspect both paths before retrying")
     return len(rows)
@@ -166,16 +223,21 @@ def reconcile(root, *, source_root=None):
 
 def validate_paths(root, source_root, row):
     allowed = {root.resolve(), (source_root or root).resolve()}
-    if any(Path(row[key]) not in allowed for key in ("source_root","destination_root")):
+    if any(Path(row[key]) not in allowed for key in ("source_root", "destination_root")):
         raise ValueError("Move belongs to a different library")
-    return (checked(Path(row["source_root"]),Path(row["src"])),
-            checked(Path(row["destination_root"]),Path(row["dst"])))
+    return (
+        checked(Path(row["source_root"]), Path(row["src"])),
+        checked(Path(row["destination_root"]), Path(row["dst"])),
+    )
 
 
 def undo(root, batch, *, source_root=None, limit=None, deleted_id=None):
     with journal(root) as conn:
-        rows = conn.execute("""SELECT * FROM file_moves WHERE library=? AND batch=?
-            AND state='done' AND reverse_of IS NULL ORDER BY id DESC""", (str(root.resolve()),batch)).fetchall()
+        rows = conn.execute(
+            """SELECT * FROM file_moves WHERE library=? AND batch=?
+            AND state='done' AND reverse_of IS NULL ORDER BY id DESC""",
+            (str(root.resolve()), batch),
+        ).fetchall()
     if deleted_id is not None:
         rows = [row for row in rows if row["kind"] == "delete" and row["media_id"] == deleted_id]
     if not rows or (limit is not None and limit <= 0):
@@ -183,13 +245,24 @@ def undo(root, batch, *, source_root=None, limit=None, deleted_id=None):
     reverse_batch = uuid4().hex
     for row in rows[:limit]:
         src, dst = validate_paths(root, source_root, row)
-        move(root,dst,src,batch=reverse_batch,source_root=Path(row["destination_root"]),
-             destination_root=Path(row["source_root"]),kind="restore",reverse_of=row["id"],expected=row["sha256"])
+        move(
+            root,
+            dst,
+            src,
+            batch=reverse_batch,
+            source_root=Path(row["destination_root"]),
+            destination_root=Path(row["source_root"]),
+            kind="restore",
+            reverse_of=row["id"],
+            expected=row["sha256"],
+        )
     return len(rows[:limit])
+
 
 @contextmanager
 def writer(root: Path):
     import fcntl
+
     folder = checked(root, root / "_MANIFESTS")
     folder.mkdir(exist_ok=True)
     with checked(root, folder / ".tgmm-writer.lock").open("a") as handle:

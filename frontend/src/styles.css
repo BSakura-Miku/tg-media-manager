@@ -474,6 +474,8 @@ select, input {
 
 .diagnosticCard {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
   gap: 10px;
   min-width: 0;
   padding: 13px;
@@ -498,6 +500,9 @@ select, input {
 }
 
 .diagnosticTop span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: right;
   color: var(--accent);
   font-weight: 760;
   font-variant-numeric: tabular-nums;
