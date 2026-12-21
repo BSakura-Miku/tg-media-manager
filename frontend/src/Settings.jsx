@@ -21,8 +21,8 @@ export function CapabilityCenter({ catalog, start, busy, t }) {
     { id: 'metadata', group: 'core', name: t.metadataBackfill, status: 'ready', source: 'ffprobe / Pillow', purpose: t.metadataBackfillHint, deleteable: false, action: 'metadata-backfill' },
     { id: 'faces', group: 'downloadable', name: t.faces, status: ready('insightface-buffalo-l') ? 'ready' : 'missing', source: 'InsightFace / ArcFace', purpose: t.faceMergeHelp, model: byId['insightface-buffalo-l'], deleteable: true, action: 'workflow-face-balanced' },
     { id: 'vision', group: 'downloadable', name: t.visionPipeline, status: ready('openclip-vit-l') ? 'ready' : 'missing', source: 'OpenCLIP / CLIP', purpose: t.modelHint, model: byId['openclip-vit-l'], deleteable: true, action: 'index-semantic-vision' },
-    { id: 'speech', group: 'downloadable', name: t.transcriptWorkflow, status: ready('sensevoice-small-gguf') || ready('funasr-nano-onnx') || ready('faster-whisper-small') ? 'ready' : 'missing', source: 'SenseVoice / Fun-ASR / Whisper', purpose: t.transcribeWorkflowHint, deleteable: true, action: 'transcribe' },
-    { id: 'subtitle', group: 'downloadable', name: t.subtitles, status: ready('funasr-nano-onnx') || ready('sensevoice-small-gguf') ? 'ready' : 'missing', source: 'WebVTT generator', purpose: t.textTranscriptOnly, deleteable: false, action: 'index-semantic-text' },
+    { id: 'speech', group: 'downloadable', name: t.transcriptWorkflow, status: ready('sensevoice-small-gguf') || ready('funasr-nano-onnx') || ready('faster-whisper-small') || ready('faster-whisper-medium') ? 'ready' : 'missing', source: 'SenseVoice / Fun-ASR / Whisper', purpose: t.transcribeWorkflowHint, deleteable: true, action: 'transcribe' },
+    { id: 'subtitle', group: 'downloadable', name: t.subtitles, status: ready('faster-whisper-medium') || ready('faster-whisper-small') || ready('funasr-nano-onnx') || ready('sensevoice-small-gguf') ? 'ready' : 'missing', source: 'WebVTT generator', purpose: t.textTranscriptOnly, deleteable: false, action: 'index-semantic-text' },
     { id: 'vectors', group: 'downloadable', name: t.diagnosticsTitle, status: ready('bge-small-text') && ready('openclip-vit-l') ? 'ready' : ready('openclip-vit-l') ? 'partial' : 'missing', source: 'BGE + OpenCLIP', purpose: t.quickFindHint, model: byId['bge-small-text'], deleteable: true, action: 'index-semantic-all' },
     { id: 'vlm', group: 'downloadable', name: 'VLM', status: ready('vlm-lite') ? 'ready' : 'missing', source: 'Local VLM', purpose: t.modelHint, model: byId['vlm-lite'], deleteable: true, action: 'diagnose-search' },
   ];
@@ -91,10 +91,8 @@ export function ModelsPanel({ catalog, drafts, setDrafts, manifestDraft, setMani
           <button className="panelButton" disabled={busy || recommended === 0} onClick={() => start('model-pull-recommended')}><Download size={16} />{t.downloadRecommended}</button>
         </div>
       </div>
-      <div className="modelManifestBox">
-        <label>{t.modelManifestUrl}<input value={manifestDraft || ''} onChange={event => updateManifestDraft(event.target.value)} placeholder="https://github.com/.../tgmm-model-pack.json" /></label>
-        <button className="panelButton" onClick={() => saveManifestSource(manifestDraft)}><Save size={16} />{t.saveModelSource}</button>
-        <small>{t.modelManifestHint}</small>
+      <div className="hintBox smallHint">
+        <span>{t.modelCatalogNote || (t.locale === 'zh-CN' ? '模型来源可在下方各模型卡片中单独配置和校验（SHA256）。' : 'Configure and verify (SHA256) individual model sources in the cards below.')}</span>
       </div>
       <CapabilityCenter catalog={catalog} start={start} busy={busy} t={t} />
       {busy && <div className="hintBox smallHint"><span>{t.modelBusyHint}</span></div>}

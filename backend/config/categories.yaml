@@ -1,62 +1,62 @@
-keyword_categories:
-  JK学生:
-    - jk
-    - 学生
-    - 校服
-    - 高中
-    - 学妹
-    - 学姐
-    - 学生装
-    - 制服
-  COS角色:
-    - cos
-    - cosplay
-    - 原神
-    - 王者荣耀
-    - 角色
-    - 女仆
-    - 巫女
-    - 汉服
-    - 洛丽塔
-  黑丝白丝:
-    - 黑丝
-    - 白丝
-    - 丝袜
-    - 网袜
-    - 吊带袜
-    - 裤袜
-  自拍露脸:
-    - 自拍
-    - 露脸
-    - 反差
-  露出户外:
-    - 露出
-    - 户外
-    - 楼梯
-    - 停车场
-    - 教室
-    - 宿舍
-  足交足控:
-    - 足交
-    - 足控
-    - 美足
-    - 足底
-  调教捆绑:
-    - 调教
-    - 捆绑
-    - 狗链
-    - 乳夹
-    - 项圈
-  口交:
-    - 口交
-    - 深喉
-  内射中出:
-    - 内射
-    - 中出
-  道具自慰:
-    - 道具
-    - 自慰
-    - 跳蛋
-    - 震动棒
-    - 假阳具
-
+version: 1
+categories:
+  - name: scene_environment
+    tag: 室内居家
+    keywords: [室内, 居家, 卧室, 家中, 房间, 床上, 浴室, 客厅, 酒店, 宿舍, 教室]
+  - name: scene_environment
+    tag: 户外露出
+    keywords: [户外, 露出, 公园, 街拍, 室外, 楼梯, 停车场, 海边]
+  - name: clothing_style
+    tag: JK学生
+    keywords: [jk, 学生, 校服, 高中, 学妹, 学姐, 学生装, 水手服]
+  - name: clothing_style
+    tag: 水手服制服
+    keywords: [水手服, 水手, 制服, 校服, 学院风, 百褶裙, 领结]
+  - name: clothing_style
+    tag: COS角色
+    keywords: [cos, cosplay, 角色扮演, 原神, 碧蓝, 洛丽塔, 王者荣耀, 角色, 女仆, 巫女, 汉服]
+  - name: clothing_style
+    tag: 黑丝白丝
+    keywords: [黑丝, 白丝, 丝袜, 长筒袜, 白袜, 网袜, 吊带袜, 裤袜]
+  - name: shooting_method
+    tag: 自拍露脸
+    keywords: [自拍, 露脸, 第一视角, 反差]
+  - name: shooting_method
+    tag: 第三视角
+    keywords: [第三视角, 摄影, 拍摄]
+  - name: content_type
+    tag: 足交足控
+    keywords: [足交, 足控, 脚, 美足, 足底]
+  - name: content_type
+    tag: 口交
+    keywords: [口交, 吹箫, 口活, 含弄, 舔棒, 深喉, blowjob, oral]
+  - name: content_type
+    tag: 手交
+    keywords: [手交, 手活, 撸动, 打手枪, handjob]
+  - name: content_type
+    tag: 后入
+    keywords: [后入, 背入, 后背体位, doggy]
+  - name: content_type
+    tag: 骑乘
+    keywords: [骑乘, 女上位, 坐上去, cowgirl]
+  - name: content_type
+    tag: 内射中出
+    keywords: [内射, 中出, 无套内射, 体内射精]
+  - name: content_type
+    tag: 道具自慰
+    keywords: [自慰, 自摸, 玩具, 跳蛋, 震动棒, 假阳具, 道具]
+  - name: content_type
+    tag: 调教捆绑
+    keywords: [调教, 捆绑, 束缚, 绑缚, 绳缚, sm, 狗链, 乳夹, 项圈]
+  - name: clothing_style
+    tag: 死库水泳装
+    keywords: [死库水, 学校泳装, 竞泳, 泳装, 泳衣, 比基尼, school swimsuit]
+  - name: quality
+    tag: 4K
+    keywords: [4k, 2160p]
+  - name: quality
+    tag: 1080P
+    keywords: [1080p, fhd]
+  - name: quality
+    tag: 720P
+    keywords: [720p, hd]

@@ -1,9 +1,12 @@
+import { useMediaSelection } from './useMediaSelection.js';
 import React, { useState, useRef, useEffect } from 'react';
+import { api } from './api.js';
 import { MEDIA_PAGE_SIZE, THUMBNAIL_REVISION } from './config.js';
 import { advanceInfiniteOffset, isInfiniteScrollSentinelNearViewport } from './appLogic.js';
 import { MediaZoomControl, PaginationControls } from './GridControls.jsx';
 import { Shuffle, Database, Search, Archive, RefreshCw } from 'lucide-react';
 import { MediaGrid } from './MediaGrid.jsx';
+import { MediaViewer } from './MediaViewer.jsx';
 import { prettyNumber, ResultsTable, Empty } from './shared.jsx';
 
 export function RandomFlowPanel({ mediaResults, loadRandomMedia, onDeleted, onPatched, mediaZoom, setMediaZoom, t }) {
@@ -118,7 +121,7 @@ export function RandomFlowPanel({ mediaResults, loadRandomMedia, onDeleted, onPa
   );
 }
 
-export function LibraryPanel({ results, mediaResults, mediaFilters, similarityResults, loadMedia, loadSimilarity, start, performSearch, setQuery, setSource, onDeleted, onPatched, mediaZoom, setMediaZoom, t }) {
+export function LibraryPanel({ results, mediaResults, mediaFilters, similarityResults, loadMedia, loadSimilarity, start, performSearch, source = 'all', query = '', searchLoading = false, setQuery, setSource, onDeleted, onPatched, mediaZoom, setMediaZoom, t }) {
   const [mediaQuery, setMediaQuery] = useState(mediaFilters.q || '');
   const [mediaType, setMediaType] = useState(mediaFilters.media_type || 'all');
   const [mediaTag, setMediaTag] = useState(mediaFilters.tag || '');
@@ -219,6 +222,13 @@ export function LibraryPanel({ results, mediaResults, mediaFilters, similarityRe
       <section className="panel">
         <div className="panelHead"><h2>{t.library}</h2><span>{t.libraryQuickSearch}</span></div>
         <div className="hintBox"><span>{t.libraryHelp}</span></div>
+        <form className="manifestSearchBar" onSubmit={event => { event.preventDefault(); performSearch(query, source); }}>
+          <select value={source} onChange={event => setSource(event.target.value)} title="Search source" aria-label="Search source">
+            {['all', 'manifest', 'move_plan', 'applied', 'filename_words', 'filename_analysis', 'face_groups', 'face_merge_suggestions', 'vision_labels', 'vision_move_plan', 'organized_duplicates'].map(item => <option value={item} key={item}>{t[item] || item}</option>)}
+          </select>
+          <input value={query} onChange={event => setQuery(event.target.value)} placeholder={t.searchPlaceholder} aria-label={t.searchPlaceholder} />
+          <button type="submit" disabled={searchLoading}><Search size={15} />{searchLoading ? t.loadingMore : t.searchResults}</button>
+        </form>
         <div className="quickGrid">{quick.map(([src, value]) => <button key={`${src}-${value}`} onClick={() => quickSearch(src, value)}>{src}: {value}</button>)}</div>
       </section>
       <section className="panel"><div className="panelHead"><h2>{t.searchResults}</h2><span>{results.length} rows</span></div><ResultsTable rows={results} t={t} /></section>
@@ -227,23 +237,57 @@ export function LibraryPanel({ results, mediaResults, mediaFilters, similarityRe
 }
 
 export function SimilarityPanel({ groups, start, refresh, t }) {
+  const {
+    selected: viewerItem, detail: viewerDetail, detailLoading: viewerLoading,
+    detailError: viewerError, selectionKey, open: openMember, reloadSelected, close,
+  } = useMediaSelection();
+  async function deleteCandidate(item) {
+    if (!item?.id || !window.confirm((t.deleteMediaConfirm || 'Move this file to recycle bin?') + `\n${item.filename || item.id}`)) return;
+    await api(`/api/media/${item.id}`, { method: 'DELETE' });
+    refresh?.();
+  }
   return (
     <section className="panel">
       <div className="panelHead"><h2>{t.similarityGroups}</h2><div className="panelActions"><button className="panelButton" onClick={() => start('index-similarity')}><Archive size={16} />{t.rebuildSimilarity}</button><button className="panelButton" onClick={refresh}><RefreshCw size={16} />{t.refreshState || t.ready}</button></div><span>{groups.length}</span></div>
-      {!groups.length ? <Empty label={t.noRows} /> : <div className="similarityGrid">{groups.map(group => <SimilarityCard group={group} key={group.id} />)}</div>}
+      {!groups.length ? <Empty label={t.noRows} /> : <div className="similarityGrid">{groups.map(group => <SimilarityCard group={group} key={group.id} onInspect={openMember} onDeleteCandidate={deleteCandidate} t={t} />)}</div>}
+      {viewerItem && (
+        <MediaViewer
+          key={selectionKey}
+          item={viewerItem}
+          detail={viewerDetail}
+          loading={viewerLoading}
+          error={viewerError}
+          reload={reloadSelected}
+          onDeleted={() => refresh?.()}
+          onPatched={() => {}}
+          close={close}
+          t={t}
+        />
+      )}
     </section>
   );
 }
 
-export function SimilarityCard({ group }) {
+export function SimilarityCard({ group, onInspect, onDeleteCandidate, t }) {
   return (
     <article className="similarityCard">
       <div className="similarityHead"><strong>{group.kind}</strong><span>{group.members}</span></div>
       <div className="similarityItems">
         {(group.items || []).slice(0, 4).map(item => (
           <div className="similarityItem" key={item.id}>
-            <img src={`/api/media/${item.id}/thumbnail?v=${THUMBNAIL_REVISION}`} alt={item.filename} loading="lazy" decoding="async" onError={event => { event.currentTarget.style.display = 'none'; }} />
-            <div><strong>{item.role}</strong><span>{item.filename}</span></div>
+            <button type="button" className="similarityInspectBtn" onClick={() => onInspect?.(item)}>
+              <img src={`/api/media/${item.id}/thumbnail?v=${THUMBNAIL_REVISION}`} alt={item.filename} loading="lazy" decoding="async" onError={event => { event.currentTarget.style.display = 'none'; }} />
+              <div><strong>{item.role}</strong><span>{item.filename}</span></div>
+            </button>
+            {item.role === 'candidate' && onDeleteCandidate && (
+              <button
+                type="button"
+                className="panelButton dangerButton similarityDeleteBtn"
+                onClick={() => onDeleteCandidate(item)}
+              >
+                {t?.moveToTrash || 'Move to Trash'}
+              </button>
+            )}
           </div>
         ))}
       </div>

@@ -1,15 +1,17 @@
+import { useMediaSelection } from './useMediaSelection.js';
 import { estimatedMediaTotal, prettyNumber, Stat, Empty, MediaThumbImage, prettyBytes } from './shared.jsx';
 import { FolderOpen, Tags, Users, ScanFace, CheckCircle2, Film, ImageIcon, HardDrive, Search, Archive, Play, Camera, Mic } from 'lucide-react';
-import React, { useState } from 'react';
-import { api } from './api.js';
+import React from 'react';
 import { MediaViewer } from './MediaViewer.jsx';
+import { stepMediaIndex } from './appLogic.js';
+import { jobPercent } from './Jobs.jsx';
 import { formatSeconds } from './format.js';
 
 export function BucketPanel({ title, rows }) {
   return <div className="panel"><div className="panelHead"><h2>{title}</h2><span>{rows.length}</span></div><div className="list">{rows.map(item => <div className="row" key={item.name}><span>{item.name}</span><strong>{item.files}</strong></div>)}</div></div>;
 }
 
-export function DashboardPanel({ summary, jobs, mediaResults, tagGraph, loadMedia, openJob, setActive, t }) {
+export function DashboardPanel({ summary, jobs, mediaResults, tagGraph, loadMedia, onDeleted, onPatched, openJob, setActive, t }) {
   const top = summary?.top || {};
   const keywords = summary?.keywords || [];
   const actors = summary?.actors_sample || [];
@@ -32,7 +34,7 @@ export function DashboardPanel({ summary, jobs, mediaResults, tagGraph, loadMedi
       </section>
       <section className="dashboardMain">
         <DashboardTagGraph graph={tagGraph} keywords={keywords} loadMedia={loadMedia} setActive={setActive} t={t} />
-        <RecentMediaPanel items={items} total={mediaResults.total || items.length} setActive={setActive} t={t} />
+        <RecentMediaPanel items={items} total={mediaResults.total || items.length} onDeleted={onDeleted} onPatched={onPatched} setActive={setActive} t={t} />
       </section>
       <section className="dashboardBottom">
         <DashboardJobs jobs={jobs} openJob={openJob} setActive={setActive} t={t} />
@@ -85,19 +87,35 @@ export function DashboardTagGraph({ graph, keywords, loadMedia, setActive, t }) 
   );
 }
 
-export function RecentMediaPanel({ items, total, setActive, t }) {
-  const [selected, setSelected] = useState(null);
-  const [detail, setDetail] = useState(null);
-  async function open(item) {
-    setSelected(item);
-    setDetail(await api(`/api/media/${item.id}`));
-  }
+export function RecentMediaPanel({ items, total, onDeleted, onPatched, setActive, t }) {
+  const {
+    selected, detail, detailLoading, detailError, selectionKey, open, reloadSelected, close,
+  } = useMediaSelection(onPatched);
+  const prevItem = selected ? stepMediaIndex(items, selected.id, -1) : null;
+  const nextItem = selected ? stepMediaIndex(items, selected.id, 1) : null;
   return (
     <section className="panel recentPanel">
       <div className="panelHead"><h2>{t.recentAdded}</h2><button className="softLink" onClick={() => setActive('library')}>{t.viewAll}</button></div>
       {!items.length ? <Empty label={t.recentEmpty} /> : <div className="recentGrid">{items.map(item => <RecentMediaCard item={item} key={item.id} open={open} />)}</div>}
       <div className="panelFoot">{prettyNumber(total)} {t.media}</div>
-      {selected && <MediaViewer item={selected} detail={detail} close={() => { setSelected(null); setDetail(null); }} t={t} />}
+      {selected && (
+        <MediaViewer
+          key={selectionKey}
+          item={selected}
+          detail={detail}
+          loading={detailLoading}
+          error={detailError}
+          reload={reloadSelected}
+          onDeleted={onDeleted}
+          onPatched={onPatched}
+          hasPrevious={Boolean(prevItem)}
+          hasNext={Boolean(nextItem)}
+          onPrevious={prevItem ? () => open(prevItem) : undefined}
+          onNext={nextItem ? () => open(nextItem) : undefined}
+          close={close}
+          t={t}
+        />
+      )}
     </section>
   );
 }
@@ -121,7 +139,7 @@ export function DashboardJobs({ jobs, openJob, setActive, t }) {
     <section className="panel taskPanel">
       <div className="panelHead"><h2>{t.taskList}</h2><button className="softLink" onClick={() => setActive('jobs')}>{t.viewAllTasks}</button></div>
       {!rows.length ? <Empty label={t.noRows} /> : <div className="taskRows">{rows.map(job => {
-        const progress = job.status === 'done' ? 100 : job.status === 'running' ? 66 : job.status === 'queued' ? 28 : 0;
+        const progress = jobPercent(job);
         return (
           <button className="taskRow" key={job.id} onClick={() => { openJob(job.id); setActive('jobs'); }}>
             <span>{job.command}</span>

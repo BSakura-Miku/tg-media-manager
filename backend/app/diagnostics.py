@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -10,15 +11,47 @@ from .sources import output_root, read_csv
 from .speech import timed_transcript_segments
 
 
+DIAGNOSTICS_TTL_SECONDS = 15.0
+_DIAGNOSTICS_CACHE: dict[str, tuple[float, dict]] = {}
+_DIAGNOSTICS_LOCK = threading.Lock()
+
+DIAGNOSTICS_BUCKETS: tuple[str, ...] = (
+    "missing_dimensions",
+    "missing_duration",
+    "missing_resolution",
+    "missing_tags",
+    "missing_transcripts",
+    "missing_timed_subtitles",
+    "missing_thumbnails",
+    "transcription_failures",
+    "review",
+)
+
+
+def invalidate_diagnostics_cache(root: Path | None = None) -> None:
+    with _DIAGNOSTICS_LOCK:
+        if root is None:
+            _DIAGNOSTICS_CACHE.clear()
+        else:
+            _DIAGNOSTICS_CACHE.pop(str(root), None)
+
+
 def percent(part: int | float, total: int | float) -> int:
     if not total:
         return 0
     return int(round(max(0, min(100, float(part) / float(total) * 100))))
 
 
-def media_index_diagnostics(root: Path | None = None) -> dict:
+def media_index_diagnostics(root: Path | None = None, *, bypass_cache: bool = False) -> dict:
     init_db()
     root = root or output_root()
+    cache_key = str(root)
+    if not bypass_cache:
+        now = time.time()
+        with _DIAGNOSTICS_LOCK:
+            cached = _DIAGNOSTICS_CACHE.get(cache_key)
+            if cached and now - cached[0] < DIAGNOSTICS_TTL_SECONDS:
+                return cached[1]
     with connect() as conn:
         totals = conn.execute(
             """
@@ -84,7 +117,7 @@ def media_index_diagnostics(root: Path | None = None) -> dict:
             FROM media_tags t
             JOIN media_items m ON m.id=t.media_id
             WHERE m.root=? AND m.missing_since IS NULL AND m.risk_state='normal' AND (
-                t.source IN ('vision', 'openclip', 'calibrated-vision')
+                t.source IN ('vision', 'openclip', 'vision-calibrated', 'calibrated-vision')
                 OR t.category IN ('scene_environment', 'clothing_style', 'shooting_method', 'content_type', 'vision')
             )
             """,
@@ -100,6 +133,19 @@ def media_index_diagnostics(root: Path | None = None) -> dict:
             """,
             (str(root),),
         ).fetchall()
+        text_vector_media = int(
+            conn.execute(
+                """
+                SELECT COUNT(DISTINCT e.media_id) AS count
+                FROM media_embeddings e
+                JOIN media_items m ON m.id=e.media_id
+                WHERE m.root=? AND m.missing_since IS NULL AND m.risk_state='normal'
+                  AND e.kind IN ('text', 'bge_text')
+                """,
+                (str(root),),
+            ).fetchone()["count"]
+            or 0
+        )
         transcription_states = conn.execute(
             """
             SELECT ts.status, COUNT(*) AS count
@@ -133,8 +179,6 @@ def media_index_diagnostics(root: Path | None = None) -> dict:
         ).fetchone()
     total = int(totals["total"] or 0)
     videos = int(totals["videos"] or 0)
-    thumbs_dir = root / "_MANIFESTS" / "media_thumbs_v8"
-    thumb_count = sum(1 for _ in thumbs_dir.rglob("*.jpg")) if thumbs_dir.exists() else 0
     subtitles = root / "_MANIFESTS" / "subtitles"
     subtitle_count = sum(1 for _ in subtitles.rglob("*.vtt")) if subtitles.exists() else 0
     face_group_rows = len(read_csv(root / "_MANIFESTS" / "face_groups.csv"))
@@ -145,11 +189,13 @@ def media_index_diagnostics(root: Path | None = None) -> dict:
     except Exception as exc:
         thumb_health = {
             "error": str(exc),
+            "cached_files": 0,
             "sample_checked": 0,
             "sample_healthy": 0,
             "sample_unhealthy": 0,
             "sample_missing": 0,
         }
+    thumb_count = int(thumb_health.get("cached_files") or 0)
     try:
         from .model_manager import model_catalog
 
@@ -245,9 +291,9 @@ def media_index_diagnostics(root: Path | None = None) -> dict:
         {
             "id": "text_vectors",
             "label": "Text vectors",
-            "ready": int(embedding_counts.get("text", 0) or embedding_counts.get("bge_text", 0)),
+            "ready": text_vector_media,
             "total": total,
-            "percent": percent(embedding_counts.get("text", 0) or embedding_counts.get("bge_text", 0), total),
+            "percent": percent(text_vector_media, total),
             "action": "index-semantic-text",
         },
         {
@@ -317,7 +363,7 @@ def media_index_diagnostics(root: Path | None = None) -> dict:
                 "command": "transcribe",
             }
         )
-    return {
+    result = {
         "root": str(root),
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "media": {
@@ -353,3 +399,119 @@ def media_index_diagnostics(root: Path | None = None) -> dict:
         "coverage": coverage,
         "recommendations": recommendations,
     }
+    with _DIAGNOSTICS_LOCK:
+        _DIAGNOSTICS_CACHE[cache_key] = (time.time(), result)
+    return result
+
+
+def diagnostics_bucket_media(
+    bucket: str,
+    root: Path | None = None,
+    limit: int = 80,
+    offset: int = 0,
+) -> dict:
+    if bucket not in DIAGNOSTICS_BUCKETS:
+        raise ValueError(f"Unknown diagnostics bucket: {bucket}")
+    init_db()
+    root = root or output_root()
+    safe_limit = max(1, min(300, int(limit or 80)))
+    safe_offset = max(0, int(offset or 0))
+    select_prefix = """
+        SELECT
+            m.*,
+            GROUP_CONCAT(t.tag, ',') AS tags,
+            CASE WHEN EXISTS (
+                SELECT 1 FROM media_tags ft
+                WHERE ft.media_id=m.id AND ft.tag='Favorite' AND ft.state != 'rejected'
+            ) THEN 1 ELSE 0 END AS favorite
+        FROM media_items m
+        LEFT JOIN media_tags t ON t.media_id=m.id AND t.state != 'rejected'
+    """
+    sql_conditions: dict[str, str] = {
+        "missing_dimensions": "m.root=? AND m.missing_since IS NULL AND m.risk_state='normal' AND (m.width IS NULL OR m.height IS NULL)",
+        "missing_duration": "m.root=? AND m.missing_since IS NULL AND m.risk_state='normal' AND m.media_type='video' AND (m.duration IS NULL OR m.duration <= 0)",
+        "missing_resolution": "m.root=? AND m.missing_since IS NULL AND m.risk_state='normal' AND m.resolution=''",
+        "missing_tags": "m.root=? AND m.missing_since IS NULL AND m.risk_state='normal' AND NOT EXISTS (SELECT 1 FROM media_tags mt WHERE mt.media_id=m.id AND mt.state != 'rejected')",
+        "missing_transcripts": "m.root=? AND m.missing_since IS NULL AND m.risk_state='normal' AND m.media_type='video' AND NOT EXISTS (SELECT 1 FROM media_transcripts tr WHERE tr.media_id=m.id)",
+        "transcription_failures": "m.root=? AND m.missing_since IS NULL AND m.risk_state='normal' AND EXISTS (SELECT 1 FROM media_transcription_state ts WHERE ts.media_id=m.id AND ts.status IN ('retry', 'permanent_failure'))",
+        "review": "m.root=? AND m.missing_since IS NULL AND m.risk_state!='deleted' AND (m.risk_state='review' OR EXISTS (SELECT 1 FROM media_tags rt WHERE rt.media_id=m.id AND rt.category='risk' AND rt.state != 'rejected'))",
+    }
+    with connect() as conn:
+        if bucket in sql_conditions:
+            where = sql_conditions[bucket]
+            total = int(conn.execute(f"SELECT COUNT(*) AS c FROM media_items m WHERE {where}", (str(root),)).fetchone()["c"])
+            rows = conn.execute(
+                f"{select_prefix} WHERE {where} GROUP BY m.id ORDER BY m.mtime DESC, m.id DESC LIMIT ? OFFSET ?",
+                (str(root), safe_limit, safe_offset),
+            ).fetchall()
+            return {
+                "bucket": bucket,
+                "total": total,
+                "limit": safe_limit,
+                "offset": safe_offset,
+                "items": [dict(row) for row in rows],
+            }
+        if bucket == "missing_timed_subtitles":
+            rows = conn.execute(
+                f"""
+                {select_prefix}
+                LEFT JOIN media_transcripts tr ON tr.media_id=m.id
+                WHERE m.root=? AND m.missing_since IS NULL AND m.risk_state='normal' AND m.media_type='video'
+                GROUP BY m.id
+                ORDER BY m.mtime DESC, m.id DESC
+                """,
+                (str(root),),
+            ).fetchall()
+            seg_map = {
+                int(r["media_id"]): r["segments_json"]
+                for r in conn.execute(
+                    """
+                    SELECT tr.media_id, tr.segments_json
+                    FROM media_transcripts tr
+                    JOIN media_items m ON m.id=tr.media_id
+                    WHERE m.root=? AND m.missing_since IS NULL AND m.risk_state='normal' AND m.media_type='video'
+                    """,
+                    (str(root),),
+                ).fetchall()
+            }
+            matched: list[dict] = []
+            for row in rows:
+                data = dict(row)
+                raw_seg = seg_map.get(int(data["id"]), "[]")
+                try:
+                    segments = json.loads(raw_seg or "[]")
+                except Exception:
+                    segments = []
+                if not timed_transcript_segments(segments):
+                    matched.append(data)
+            return {
+                "bucket": bucket,
+                "total": len(matched),
+                "limit": safe_limit,
+                "offset": safe_offset,
+                "items": matched[safe_offset : safe_offset + safe_limit],
+            }
+        # missing_thumbnails
+        from .thumbnail_tools import cached_thumbnail_is_healthy, thumbnail_path
+
+        rows = conn.execute(
+            f"""
+            {select_prefix}
+            WHERE m.root=? AND m.missing_since IS NULL AND m.risk_state='normal'
+            GROUP BY m.id
+            ORDER BY m.mtime DESC, m.id DESC
+            """,
+            (str(root),),
+        ).fetchall()
+        matched = []
+        for row in rows:
+            thumb = thumbnail_path(root, int(row["id"]))
+            if not thumb.exists() or not cached_thumbnail_is_healthy(thumb):
+                matched.append(dict(row))
+        return {
+            "bucket": bucket,
+            "total": len(matched),
+            "limit": safe_limit,
+            "offset": safe_offset,
+            "items": matched[safe_offset : safe_offset + safe_limit],
+        }

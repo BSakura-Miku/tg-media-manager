@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { DEFAULT_MEDIA_FILTERS, addRecentSearch, buildQuickFindPreset, buildFreshQuickFindPreset } from './appLogic.js';
+import { DEFAULT_MEDIA_FILTERS, addRecentSearch, buildQuickFindPreset, buildFreshQuickFindPreset, extractQuickFindAutoFilters } from './appLogic.js';
 import { api } from './api.js';
 import { compactSearchParams, MEDIA_PAGE_SIZE } from './config.js';
 import { MediaZoomControl, PaginationControls } from './GridControls.jsx';
@@ -11,6 +11,7 @@ export function QuickFindPanel({ mediaResults, mediaFilters, savedSearches, save
   const [filters, setFilters] = useState({ ...DEFAULT_MEDIA_FILTERS, semantic: 'true', ...(mediaFilters || {}) });
   const filtersRef = useRef(filters);
   const appliedFiltersRef = useRef(filters);
+  const autoFiltersRef = useRef({ min_duration: '', resolution: '', tag: '' });
   const [saveName, setSaveName] = useState('');
   const [loading, setLoading] = useState(false);
   const [panelError, setPanelError] = useState('');
@@ -99,6 +100,9 @@ export function QuickFindPanel({ mediaResults, mediaFilters, savedSearches, save
     }
   }
   function update(key, value) {
+    if (key === 'min_duration' || key === 'resolution' || key === 'tag') {
+      autoFiltersRef.current = { ...autoFiltersRef.current, [key]: '' };
+    }
     setFilters(current => {
       const next = { ...current, [key]: value };
       filtersRef.current = next;
@@ -106,12 +110,14 @@ export function QuickFindPanel({ mediaResults, mediaFilters, savedSearches, save
     });
   }
   function applySemanticPreset(value, base = filtersRef.current) {
-    const next = buildQuickFindPreset(value, base);
+    const next = buildQuickFindPreset(value, base, autoFiltersRef.current);
+    autoFiltersRef.current = extractQuickFindAutoFilters(value);
     replaceFilters(next);
     return next;
   }
   async function runPreset(value) {
     const next = buildFreshQuickFindPreset(value);
+    autoFiltersRef.current = extractQuickFindAutoFilters(value);
     replaceFilters(next);
     appliedFiltersRef.current = next;
     setPanelError('');
@@ -170,7 +176,7 @@ export function QuickFindPanel({ mediaResults, mediaFilters, savedSearches, save
     [t.intentExclude, intent.exclude_terms || [], 'exclude'],
   ].filter(([, values]) => values.length);
   return (
-    <section className="panel quickFindPanel smartSearchPanel" ref={pageTopRef}>
+    <section className="galleryHeroPanel quickFindPanel smartSearchPanel" ref={pageTopRef}>
       <div className="panelHead smartHero">
         <div><h2>{t.quickFindTitle}</h2><p>{t.quickFindHint}</p></div>
         <MediaZoomControl value={mediaZoom} setValue={setMediaZoom} t={t} />
@@ -237,7 +243,7 @@ export function QuickFindPanel({ mediaResults, mediaFilters, savedSearches, save
         {!!savedSearches?.length && <div className="savedSearchList">
           {savedSearches.map(item => (
             <span className="savedSearchChip" key={item.id}>
-              <button type="button" onClick={() => { const next = { ...DEFAULT_MEDIA_FILTERS, ...(item.filters || {}) }; replaceFilters(next); appliedFiltersRef.current = next; setPageOffset(0); loadMedia({ ...next, limit: MEDIA_PAGE_SIZE, offset: 0 }).catch(exc => setPanelError(exc.message)); }}>{item.name}</button>
+              <button type="button" onClick={() => { const next = { ...DEFAULT_MEDIA_FILTERS, ...(item.filters || {}) }; autoFiltersRef.current = { min_duration: '', resolution: '', tag: '' }; replaceFilters(next); appliedFiltersRef.current = next; setPageOffset(0); loadMedia({ ...next, limit: MEDIA_PAGE_SIZE, offset: 0 }).catch(exc => setPanelError(exc.message)); }}>{item.name}</button>
               <button type="button" title={t.deleteSavedSearch} aria-label={t.deleteSavedSearch} onClick={() => deleteSavedSearch(item.id).catch(exc => setPanelError(exc.message))}><XCircle size={13} /></button>
             </span>
           ))}

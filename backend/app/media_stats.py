@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import threading
 import time
 from collections import Counter
 from pathlib import Path
@@ -11,6 +12,7 @@ from .db import connect, get_settings, init_db
 
 
 _SUMMARY_CACHE: tuple[float, dict] | None = None
+_SUMMARY_LOCK = threading.Lock()
 SUMMARY_TTL_SECONDS = 30
 
 
@@ -108,8 +110,12 @@ def csv_count(path: Path) -> int:
     if not path.exists():
         return 0
     try:
-        text = path.read_text(encoding="utf-8-sig", errors="replace").replace("\x00", "")
-        return max(0, sum(1 for _ in text.splitlines()) - 1)
+        count = 0
+        with path.open("r", encoding="utf-8-sig", errors="ignore") as handle:
+            for line in handle:
+                if line.strip("\r\n\x00"):
+                    count += 1
+        return max(0, count - 1)
     except Exception:
         return 0
 
@@ -179,9 +185,14 @@ def summary() -> dict:
     now = time.time()
     root = media_root()
     library = output_root()
-    if (_SUMMARY_CACHE and now - _SUMMARY_CACHE[0] < SUMMARY_TTL_SECONDS
-            and _SUMMARY_CACHE[1]["root"] == str(root) and _SUMMARY_CACHE[1]["output_root"] == str(library)):
-        return _SUMMARY_CACHE[1]
+    with _SUMMARY_LOCK:
+        if (
+            _SUMMARY_CACHE
+            and now - _SUMMARY_CACHE[0] < SUMMARY_TTL_SECONDS
+            and _SUMMARY_CACHE[1]["root"] == str(root)
+            and _SUMMARY_CACHE[1]["output_root"] == str(library)
+        ):
+            return _SUMMARY_CACHE[1]
     manifests = library / "_MANIFESTS"
     state = read_json(manifests / "library_state.json")
     rollup_cache: dict | None = None
@@ -209,6 +220,11 @@ def summary() -> dict:
         for name in source_names
     }
     media_storage = indexed_media_storage()
+    derived_media_types = {
+        "photo": int((media_storage.get("photo") or {}).get("count") or 0),
+        "video": int((media_storage.get("video") or {}).get("count") or 0),
+        "other": int((media_storage.get("other") or {}).get("count") or 0),
+    }
     data = {
         "root": str(root),
         "output_root": str(library),
@@ -216,13 +232,13 @@ def summary() -> dict:
         "output_exists": library.exists(),
         "top": top,
         "source_leftovers": state.get("source_leftovers") or source_leftovers,
-        "media_types": state.get("media_types") or indexed_media_counts(),
+        "media_types": state.get("media_types") or derived_media_types,
         "media_storage": media_storage,
         "keywords": state.get("keywords") or ((rollup() or {}).get("keywords") or immediate_counts(library / "_REVIEW" / "Keywords")),
         "actors_sample": state.get("actors_sample") or ((rollup() or {}).get("actors_sample") or immediate_counts(library / "Actors")[:80]),
         "library_state": state,
         "summary_json": read_json(manifests / "summary.json"),
-        "applied": state.get("applied") or ({"rows": rollup()["rows"], "status": rollup()["status"]} if rollup() else applied_status(root)),
+        "applied": state.get("applied") or ({"rows": rollup()["rows"], "status": rollup()["status"]} if rollup() else applied_status(library)),
         "vision": {
             "cached_media": len([p for p in (manifests / "vision_cache").iterdir() if p.is_dir()]) if (manifests / "vision_cache").exists() else 0,
             "frame_index_rows": csv_count(manifests / "frame_index.csv"),
@@ -241,5 +257,6 @@ def summary() -> dict:
             "filename_words_rows": csv_count(manifests / "filename_words.csv"),
         },
     }
-    _SUMMARY_CACHE = (now, data)
+    with _SUMMARY_LOCK:
+        _SUMMARY_CACHE = (now, data)
     return data

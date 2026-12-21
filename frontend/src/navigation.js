@@ -82,5 +82,5 @@ export const workflowSteps = {
   'workflow-vision-plan': ['extract-frames', 'vision-scan', 'index-vision', 'apply-vision-labels'],
   'workflow-full-library': ['scan', 'filename-analysis', 'keyword-classification', 'apply-move-plan', 'normalize', 'review-cleanup', 'refresh-state', 'extract-frames', 'face-scan', 'face-cluster', 'face-report', 'apply-face-groups', 'vision-scan', 'index-vision', 'apply-vision-labels', 'dedupe', 'index-metadata', 'metadata-backfill', 'index-similarity', 'transcribe', 'thumbnail-repair', 'index-semantic', 'quality-gate'],
   'workflow-transcribe-sample': ['index-metadata', 'transcribe'],
-  'model-pull-recommended': ['model-download', 'model-download', 'model-download', 'model-download', 'model-download'],
+  'model-pull-recommended': ['model-download', 'model-download', 'model-download', 'model-download', 'model-download', 'model-download'],
 };

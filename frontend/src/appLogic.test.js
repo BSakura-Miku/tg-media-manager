@@ -1,22 +1,31 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_MEDIA_FILTERS,
+  PLAYBACK_RATES,
   addRecentSearch,
   advanceInfiniteOffset,
   appendUniqueMediaItems,
   buildFreshQuickFindPreset,
   buildQuickFindPreset,
+  clampPhotoScale,
+  clampSeekSeconds,
+  diagnosticsBucketMeta,
+  extractQuickFindAutoFilters,
   distributeMasonryItems,
   formatFaceDistance,
+  formatSeekTimestamp,
   isInfiniteScrollSentinelNearViewport,
   isStaleJob,
   jobKind,
   jobNeedsAttention,
   masonryColumnCount,
   mediaAspectRatio,
+  nextPlaybackRate,
+  normalizeRotation,
   pageWindow,
   pageHash,
   parsePageHash,
+  stepMediaIndex,
 } from './appLogic.js';
 
 describe('hash routing', () => {
@@ -88,6 +97,27 @@ describe('quick find presets and recent searches', () => {
       favorite: 'true',
       resolution: '4K',
       tag: 'COS',
+    });
+  });
+
+  it('clears previously auto-derived filters when removed from the query while keeping manual ones', () => {
+    const firstQuery = '10 分钟以上 4K 制服';
+    const first = buildQuickFindPreset(firstQuery, { ...DEFAULT_MEDIA_FILTERS, resolution: '1080' });
+    const previousAuto = extractQuickFindAutoFilters(firstQuery);
+    const updated = buildQuickFindPreset('10 分钟以上', { ...first, min_duration: '600', resolution: '4K', tag: '制服' }, previousAuto);
+    expect(updated).toMatchObject({
+      q: '10 分钟以上',
+      min_duration: '600',
+      resolution: '',
+      tag: '',
+    });
+
+    const manual = { ...DEFAULT_MEDIA_FILTERS, tag: '手动标签', resolution: '720' };
+    const cleared = buildQuickFindPreset('', manual, previousAuto);
+    expect(cleared).toMatchObject({
+      q: '',
+      tag: '手动标签',
+      resolution: '720',
     });
   });
 
@@ -175,5 +205,50 @@ describe('face distance formatting', () => {
     expect(formatFaceDistance(0.1236)).toBe('0.124');
     expect(formatFaceDistance(null)).toBe('–');
     expect(formatFaceDistance('not-a-number')).toBe('–');
+  });
+});
+
+describe('viewer navigation, seek helpers, and diagnostics buckets', () => {
+  it('clamps seek targets safely inside media duration', () => {
+    expect(clampSeekSeconds(-5, 120)).toBe(0);
+    expect(clampSeekSeconds('bad', 120)).toBe(0);
+    expect(clampSeekSeconds(45, 120)).toBe(45);
+    expect(clampSeekSeconds(200, 120)).toBe(120);
+    expect(clampSeekSeconds(45, Number.NaN)).toBe(45);
+  });
+
+  it('formats seek timestamps as MM:SS or H:MM:SS', () => {
+    expect(formatSeekTimestamp(0)).toBe('00:00');
+    expect(formatSeekTimestamp(65.2)).toBe('01:05');
+    expect(formatSeekTimestamp(3661)).toBe('1:01:01');
+  });
+
+  it('steps media items cleanly within list bounds', () => {
+    const items = [{ id: 10 }, { id: 20 }, { id: 30 }];
+    expect(stepMediaIndex(items, 10, -1)).toBeNull();
+    expect(stepMediaIndex(items, 10, 1)).toEqual({ id: 20 });
+    expect(stepMediaIndex(items, 30, 1)).toBeNull();
+    expect(stepMediaIndex(items, 20, -1)).toEqual({ id: 10 });
+    expect(stepMediaIndex(items, 999, 1)).toBeNull();
+  });
+
+  it('maps diagnostics coverage ids and bucket names to metadata', () => {
+    expect(diagnosticsBucketMeta('dimensions')).toMatchObject({ bucket: 'missing_dimensions' });
+    expect(diagnosticsBucketMeta('missing_tags')).toMatchObject({ bucket: 'missing_tags' });
+    expect(diagnosticsBucketMeta('review')).toMatchObject({ bucket: 'review' });
+    expect(diagnosticsBucketMeta('unknown_bucket')).toBeNull();
+  });
+
+  it('handles photo scale clamping, rotation normalization, and playback speed cycling', () => {
+    expect(clampPhotoScale(0.1)).toBe(0.5);
+    expect(clampPhotoScale(9)).toBe(5);
+    expect(clampPhotoScale(Number.NaN)).toBe(1);
+    expect(clampPhotoScale(1.756)).toBe(1.76);
+    expect(normalizeRotation(-90)).toBe(270);
+    expect(normalizeRotation(450)).toBe(90);
+    expect(normalizeRotation(360)).toBe(0);
+    expect(nextPlaybackRate(1)).toBe(1.25);
+    expect(nextPlaybackRate(PLAYBACK_RATES[PLAYBACK_RATES.length - 1])).toBe(PLAYBACK_RATES[0]);
+    expect(nextPlaybackRate(99)).toBe(1);
   });
 });

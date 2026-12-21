@@ -9,7 +9,7 @@ FROM python:3.11-slim-bookworm
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
 ARG APP_VERSION=dev
-ARG APP_SEMVER=2.0.0
+ARG APP_SEMVER=2.1.0
 ARG APP_IMAGE=tg-media-manager
 ARG APP_BUILT_AT=
 ARG APP_SOURCE=https://github.com/BSakura-Miku/tg-media-manager

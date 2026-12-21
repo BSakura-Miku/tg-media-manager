@@ -81,6 +81,7 @@ def rebuild_similarity_index(root: Path | None = None) -> dict:
     exact: defaultdict[str, list[dict]] = defaultdict(list)
     perceptual: defaultdict[str, list[dict]] = defaultdict(list)
     video_fingerprints: defaultdict[str, list[dict]] = defaultdict(list)
+    frames_by_media: defaultdict[int, list[str]] = defaultdict(list)
     with connect() as conn:
         rows = [
             dict(row)
@@ -89,6 +90,45 @@ def rebuild_similarity_index(root: Path | None = None) -> dict:
                 (str(root),),
             ).fetchall()
         ]
+        if enable_perceptual:
+            frame_rows = conn.execute(
+                """
+                SELECT s.media_id, s.representative_frame
+                FROM media_timeline_segments s
+                JOIN media_items m ON m.id=s.media_id
+                WHERE m.root=? AND m.missing_since IS NULL AND m.risk_state='normal'
+                  AND m.media_type='video' AND s.representative_frame != ''
+                ORDER BY s.media_id, s.start_seconds
+                """,
+                (str(root),),
+            ).fetchall()
+            for frame_row in frame_rows:
+                media_id = int(frame_row["media_id"])
+                if len(frames_by_media[media_id]) < 3:
+                    frames_by_media[media_id].append(str(frame_row["representative_frame"]))
+    # Perform disk I/O (SHA256 / dhash) outside any SQLite write lock.
+    for row in rows:
+        path = Path(row["path"])
+        if not path.exists():
+            continue
+        exact_sig = row.get("sha256")
+        if not exact_sig and enable_quick_hash:
+            exact_sig = sha256_file(path)
+        if exact_sig:
+            exact[f"{row['size_bytes']}:{exact_sig}"].append(row)
+        if enable_perceptual and row["media_type"] == "photo":
+            sig = dhash(path)
+            if sig:
+                perceptual[sig].append(row)
+        elif enable_perceptual and row["media_type"] == "video":
+            frame_hashes = []
+            for frame in frames_by_media.get(int(row["id"]), []):
+                sig = dhash(root / frame)
+                if sig:
+                    frame_hashes.append(sig)
+            if frame_hashes:
+                video_fingerprints["|".join(frame_hashes)].append(row)
+    with connect() as conn:
         conn.execute(
             "DELETE FROM similarity_members WHERE media_id IN (SELECT id FROM media_items WHERE root=?)",
             (str(root),),
@@ -96,31 +136,6 @@ def rebuild_similarity_index(root: Path | None = None) -> dict:
         conn.execute(
             "DELETE FROM similarity_groups WHERE id NOT IN (SELECT DISTINCT group_id FROM similarity_members)"
         )
-        for row in rows:
-            path = Path(row["path"])
-            if not path.exists():
-                continue
-            exact_sig = row.get("sha256")
-            if not exact_sig and enable_quick_hash:
-                exact_sig = sha256_file(path)
-            if exact_sig:
-                exact[f"{row['size_bytes']}:{exact_sig}"].append(row)
-            if enable_perceptual and row["media_type"] == "photo":
-                sig = dhash(path)
-                if sig:
-                    perceptual[sig].append(row)
-            elif enable_perceptual and row["media_type"] == "video":
-                frames = conn.execute(
-                    "SELECT representative_frame FROM media_timeline_segments WHERE media_id=? AND representative_frame != '' ORDER BY start_seconds LIMIT 3",
-                    (row["id"],),
-                ).fetchall()
-                frame_hashes = []
-                for frame in frames:
-                    sig = dhash(root / frame["representative_frame"])
-                    if sig:
-                        frame_hashes.append(sig)
-                if frame_hashes:
-                    video_fingerprints["|".join(frame_hashes)].append(row)
         groups = 0
         members = 0
         for kind, bucket in [

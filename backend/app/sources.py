@@ -3,11 +3,13 @@ from __future__ import annotations
 import csv
 import os
 import re
+import stat
 from io import StringIO
 from pathlib import Path
 from typing import Callable
 
 from .db import connect, get_settings
+from .taxonomy import load_tag_rules
 
 VIDEO_EXT = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm"}
 PHOTO_EXT = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".gif"}
@@ -21,28 +23,7 @@ PLATFORM_PATTERNS = [
     ("douyin", re.compile(r"(?i)(douyin|抖音)")),
 ]
 
-TAG_RULES = [
-    ("scene_environment", "室内居家", ["室内", "居家", "卧室", "家中", "房间", "床上"]),
-    ("scene_environment", "户外露出", ["户外", "露出", "公园", "街拍", "室外"]),
-    ("clothing_style", "JK学生", ["jk", "学生", "校服", "学妹", "水手服"]),
-    ("clothing_style", "水手服制服", ["水手服", "制服", "校服"]),
-    ("clothing_style", "COS角色", ["cos", "cosplay", "角色扮演", "原神", "碧蓝", "洛丽塔"]),
-    ("clothing_style", "黑丝白丝", ["黑丝", "白丝", "丝袜", "长筒袜", "白袜"]),
-    ("shooting_method", "自拍露脸", ["自拍", "露脸", "第一视角"]),
-    ("shooting_method", "第三视角", ["第三视角", "摄影", "拍摄"]),
-    ("content_type", "足交足控", ["足交", "足控", "脚", "美足"]),
-    ("content_type", "口交", ["口交", "吹箫", "口活", "含弄", "舔棒", "blowjob", "oral"]),
-    ("content_type", "手交", ["手交", "手活", "撸动", "打手枪", "handjob"]),
-    ("content_type", "后入", ["后入", "背入", "后背体位", "doggy"]),
-    ("content_type", "骑乘", ["骑乘", "女上位", "坐上去", "cowgirl"]),
-    ("content_type", "内射中出", ["内射", "中出", "无套内射", "体内射精"]),
-    ("content_type", "道具自慰", ["自慰", "自摸", "玩具", "跳蛋", "震动棒", "假阳具", "道具"]),
-    ("content_type", "调教捆绑", ["调教", "捆绑", "束缚", "绑缚", "绳缚", "sm"]),
-    ("clothing_style", "死库水泳装", ["死库水", "学校泳装", "竞泳", "泳装", "泳衣"]),
-    ("quality", "4K", ["4k", "2160p"]),
-    ("quality", "1080P", ["1080p", "fhd"]),
-    ("quality", "720P", ["720p", "hd"]),
-]
+TAG_RULES = [(cat, tag, list(keywords)) for cat, tag, keywords in load_tag_rules()]
 
 RISK_TERMS = ["未成年", "未满", "初中", "小学生", "幼", "萝莉", "1[2-7]岁"]
 
@@ -141,7 +122,7 @@ def parse_filename(filename: str, path: Path) -> dict:
         if any(word.lower() in lower for word in words):
             if category == "scene_environment" and not scene:
                 scene = tag
-            break
+                break
     if len(tokens) >= 3:
         series = tokens[2]
     risk_state = "review" if any(re.search(term, text, flags=re.I) for term in RISK_TERMS) else "normal"
@@ -305,7 +286,13 @@ def iter_media_files(root: Path):
         for name in files:
             path = Path(base) / name
             kind = media_type_for(path)
-            if kind != "other" and not path.is_symlink() and path.is_file():
+            if kind == "other":
+                continue
+            try:
+                mode = path.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(mode):
                 yield path, kind
 
 

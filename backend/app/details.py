@@ -27,7 +27,7 @@ def cached_sheets(path, version):
     return {row["media_path"]: row.get("contact_sheet") for row in read_csv(path) if row.get("media_path")}
 
 
-from .vectors import cosine_similarity, unpack_vector
+from .vectors import batch_cosine_scores, unpack_vector
 
 
 def similar_media(media_id: int, limit: int = 40) -> dict:
@@ -40,7 +40,8 @@ def similar_media(media_id: int, limit: int = 40) -> dict:
             return {"items": [], "total": 0}
         scores: dict[int, tuple[float, dict]] = {}
         for base_row in base:
-            base_vector = unpack_vector(base_row["vector"], int(base_row["dim"] or 0))
+            base_dim = int(base_row["dim"] or 0)
+            base_vector = unpack_vector(base_row["vector"], base_dim)
             if not base_vector:
                 continue
             rows = conn.execute(
@@ -55,13 +56,21 @@ def similar_media(media_id: int, limit: int = 40) -> dict:
                 (base_row["kind"], base_row["model"], media_id, str(output_root())),
             ).fetchall()
             weight = 1.0 if base_row["kind"] == "image" else 0.75
+            grouped: dict[int, list[dict]] = defaultdict(list)
             for row in rows:
                 data = dict(row)
-                vector = unpack_vector(data.pop("vector", None), int(data.get("dim") or 0))
-                score = cosine_similarity(base_vector, vector) * weight
-                candidate_id = int(data["media_id"])
-                if score > scores.get(candidate_id, (0.0, {}))[0]:
-                    scores[candidate_id] = (score, data)
+                dim = int(data.get("dim") or 0)
+                grouped[dim].append(data)
+            for dim, items in grouped.items():
+                if dim != len(base_vector):
+                    continue
+                blobs = [item.pop("vector", None) for item in items]
+                raw_scores = batch_cosine_scores(base_vector, blobs, dim)
+                for data, raw_score in zip(items, raw_scores):
+                    score = raw_score * weight
+                    candidate_id = int(data["media_id"])
+                    if score > scores.get(candidate_id, (0.0, {}))[0]:
+                        scores[candidate_id] = (score, data)
         items = []
         for score, data in sorted(scores.values(), key=lambda item: item[0], reverse=True)[:limit]:
             data["semantic_score"] = round(score, 6)
@@ -204,24 +213,8 @@ def media_for_author(author: str, media_type: str = "all", limit: int = 80, offs
     if media_type in {"photo", "video"}:
         clauses.append("m.media_type=?")
         params.append(media_type)
-    actor_path = f"Actors/{author}/%"
-    like = f"%{author}%"
-    clauses.append(
-        """
-        (
-            m.author LIKE ?
-            OR m.person LIKE ?
-            OR m.relative_path LIKE ?
-            OR EXISTS (
-                SELECT 1 FROM media_tags t
-                WHERE t.media_id=m.id
-                  AND t.state != 'rejected'
-                  AND (t.tag LIKE ? OR (t.category='author' AND t.tag=?))
-            )
-        )
-        """
-    )
-    params.extend([like, like, actor_path, like, author])
+    clauses.append("m.author=?")
+    params.append(author)
     where = f"WHERE {' AND '.join(clauses)}"
     with connect() as conn:
         total = int(
@@ -289,37 +282,26 @@ def tag_graph(limit_nodes: int = 80, limit_edges: int = 180, min_edge: int = 2) 
 
 def media_by_relative_paths(root: Path, relative_paths: list[str], limit: int = 120) -> dict:
     clean = []
-    names = []
     for item in relative_paths:
         if not item:
             continue
-        normalized = Path(item).as_posix()
-        clean.append(normalized)
-        name = Path(item).name
-        if name:
-            names.append(name)
+        clean.append(Path(item).as_posix())
     clean = sorted(set(clean))
-    names = sorted(set(names))
     if not clean:
         return {"items": [], "total": 0}
-    path_placeholders = ",".join("?" for _ in clean)
-    name_placeholders = ",".join("?" for _ in names) if names else "''"
-    conditions = [
-        f"m.relative_path IN ({path_placeholders})",
-        f"m.normalized_path IN ({path_placeholders})",
-    ]
-    params: list[object] = [*clean, *clean]
-    if names:
-        conditions.extend(
-            [
-                f"m.filename IN ({name_placeholders})",
-                f"m.original_name IN ({name_placeholders})",
-            ]
-        )
-        params.extend([*names, *names])
-    where = "(" + " OR ".join(conditions) + ") AND m.root=? AND m.risk_state='normal' AND m.missing_since IS NULL"
-    params.append(str(root))
+    where = (
+        "(m.relative_path IN (SELECT path FROM _face_lookup_paths)"
+        " OR m.normalized_path IN (SELECT path FROM _face_lookup_paths))"
+        " AND m.root=? AND m.risk_state='normal' AND m.missing_since IS NULL"
+    )
+    params: list[object] = [str(root)]
     with connect() as conn:
+        conn.execute("CREATE TEMP TABLE IF NOT EXISTS _face_lookup_paths (path TEXT PRIMARY KEY)")
+        conn.execute("DELETE FROM _face_lookup_paths")
+        conn.executemany(
+            "INSERT OR IGNORE INTO _face_lookup_paths(path) VALUES (?)",
+            ((path,) for path in clean),
+        )
         total = int(
             conn.execute(f"SELECT COUNT(DISTINCT m.id) AS c FROM media_items m WHERE {where}", params).fetchone()[
                 "c"

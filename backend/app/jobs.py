@@ -86,6 +86,9 @@ ALLOWED_COMMANDS = {
     "model-pull-sensevoice-fsmn-vad-gguf": [["__model_pull__", "sensevoice-fsmn-vad-gguf"]],
     "model-pull-sensevoice-llamacpp-runtime": [["__model_pull__", "sensevoice-llamacpp-runtime"]],
     "model-pull-custom-detector-onnx": [["__model_pull__", "custom-detector-onnx"]],
+    "model-pull-fastvit-t8-onnx": [["__model_pull__", "fastvit-t8-onnx"]],
+    "model-pull-deeplabv3-onnx": [["__model_pull__", "deeplabv3-onnx"]],
+    "model-pull-vlm-lite": [["__model_pull__", "vlm-lite"]],
     "model-pull-recommended": [
         ["__model_pull__", "openclip-vit-l"],
         ["__model_pull__", "insightface-buffalo-l"],
@@ -197,7 +200,12 @@ def core_script() -> Path:
 
 def normalize_job_options(command: str, options: dict | None = None) -> dict:
     normalized = dict(options or {})
-    allowed_keys = {"limit"} if command == "metadata-backfill" else set()
+    if command == "metadata-backfill":
+        allowed_keys = {"limit"}
+    elif command == "index-metadata":
+        allowed_keys = {"allow_shrink"}
+    else:
+        allowed_keys = set()
     unknown = set(normalized) - allowed_keys
     if unknown:
         raise ValueError(f"Unsupported options for {command}: {', '.join(sorted(unknown))}")
@@ -209,6 +217,8 @@ def normalize_job_options(command: str, options: dict | None = None) -> dict:
         if not 1 <= limit <= 5000:
             raise ValueError("metadata-backfill limit must be between 1 and 5000")
         normalized["limit"] = limit
+    if "allow_shrink" in normalized and not isinstance(normalized["allow_shrink"], bool):
+        raise ValueError("allow_shrink must be a boolean")
     return normalized
 
 
@@ -252,7 +262,7 @@ def request_job_cancel(job_id: int) -> None:
             raise RuntimeError(f"Job is already {row['status']}")
         if row["status"] == "queued":
             conn.execute(
-                "UPDATE jobs SET cancel_requested=1,status='cancelled',finished_at=CURRENT_TIMESTAMP WHERE id=?",
+                "UPDATE jobs SET cancel_requested=1,status='cancelled',message='cancelled',finished_at=CURRENT_TIMESTAMP WHERE id=?",
                 (job_id,),
             )
             return
@@ -361,10 +371,13 @@ def hardware_env(settings: dict) -> dict[str, str]:
     env["SENSEVOICE_GGUF_MODEL"] = settings.get("sensevoice_gguf_model") or os.environ.get(
         "SENSEVOICE_GGUF_MODEL", "/models/sensevoice/SenseVoiceSmall.gguf"
     )
-    if settings.get("sensevoice_gguf_command") or os.environ.get("SENSEVOICE_GGUF_COMMAND"):
-        env["SENSEVOICE_GGUF_COMMAND"] = settings.get("sensevoice_gguf_command") or os.environ.get(
-            "SENSEVOICE_GGUF_COMMAND", ""
-        )
+    from .settings_store import custom_asr_command_allowed
+
+    raw_cmd = settings.get("sensevoice_gguf_command") or os.environ.get("SENSEVOICE_GGUF_COMMAND", "")
+    if raw_cmd and custom_asr_command_allowed():
+        env["SENSEVOICE_GGUF_COMMAND"] = raw_cmd
+    else:
+        env.pop("SENSEVOICE_GGUF_COMMAND", None)
     env["FRAME_WORKERS"] = str(settings.get("frame_workers") or os.environ.get("FRAME_WORKERS", "1"))
     env["FRAME_CHECKPOINT_EVERY"] = str(
         settings.get("frame_checkpoint_every") or os.environ.get("FRAME_CHECKPOINT_EVERY", "100")
@@ -740,6 +753,14 @@ def run_job(job_id: int, command: str, options: dict | None = None) -> None:
             if step == ["__quality_gate__"]
             else "index-similarity"
             if step == ["__similarity_index__"]
+            else "index-semantic"
+            if step == ["__semantic_index__"]
+            else "index-semantic-text"
+            if step == ["__semantic_text_index__"]
+            else "index-semantic-vision"
+            if step == ["__semantic_vision_index__"]
+            else "diagnose-search"
+            if step == ["__diagnose_search__"]
             else "transcribe-sample"
             if step == ["__transcribe_sample__"]
             else "transcribe"
@@ -780,9 +801,11 @@ def run_job(job_id: int, command: str, options: dict | None = None) -> None:
                         Path(output_root),
                         progress=metadata_progress_printer,
                         cancel_check=lambda: is_cancel_requested(job_id),
+                        allow_shrink=bool(job_options.get("allow_shrink", False)),
                     ),
                     "index-metadata running",
                 )
+                job_warnings.extend(result.get("warnings") or [])
                 stdout_parts.append(f"$ index-metadata\n{captured}\n{result}")
                 returncode = 130 if result.get("cancelled") else 0
             elif step == ["__metadata_backfill__"]:
@@ -970,9 +993,9 @@ def run_job(job_id: int, command: str, options: dict | None = None) -> None:
                 if err:
                     stderr_parts.append(f"$ {' '.join(step_args)}\n{err}")
                 returncode = code
-            update_job_progress(job_id, progress=int(index / max(1, total_steps) * 100), message=f"{stage} done")
             if returncode not in {0, 2}:
                 break
+            update_job_progress(job_id, progress=int(index / max(1, total_steps) * 100), message=f"{stage} done")
             if returncode == 2:
                 job_warnings.append(f"{stage} returned warnings")
             if is_cancel_requested(job_id):
@@ -1018,10 +1041,16 @@ def run_job(job_id: int, command: str, options: dict | None = None) -> None:
                     ),
                 )
     except Exception as exc:
+        stderr_parts.append(repr(exc))
         with connect() as conn:
             conn.execute(
-                "UPDATE jobs SET status='failed', finished_at=CURRENT_TIMESTAMP, stderr=?, message=? WHERE id=?",
-                (repr(exc), "exception", job_id),
+                "UPDATE jobs SET status='failed', finished_at=CURRENT_TIMESTAMP, stdout=?, stderr=?, message=? WHERE id=?",
+                (
+                    "\n".join(stdout_parts)[-20000:],
+                    "\n".join(stderr_parts)[-20000:],
+                    "exception",
+                    job_id,
+                ),
             )
     finally:
         try:

@@ -59,3 +59,46 @@ def cosine_similarity(left: list[float], right: list[float]) -> float:
         return 0.0
     count = min(len(left), len(right))
     return float(sum(left[i] * right[i] for i in range(count)))
+
+
+def batch_cosine_scores(
+    query_vector: list[float],
+    blobs: list[bytes | memoryview | None],
+    dim: int,
+) -> list[float]:
+    if not blobs or not query_vector or dim <= 0:
+        return [0.0] * len(blobs)
+    expected = dim * 4
+    if len(query_vector) != dim:
+        if len(query_vector) < dim:
+            return [0.0] * len(blobs)
+        q_vec = query_vector[:dim]
+    else:
+        q_vec = query_vector
+    try:
+        import numpy as np  # type: ignore
+
+        valid_indices: list[int] = []
+        valid_slices: list[bytes] = []
+        for idx, blob in enumerate(blobs):
+            if not blob:
+                continue
+            raw = bytes(blob)
+            if len(raw) < expected:
+                continue
+            valid_indices.append(idx)
+            valid_slices.append(raw[:expected])
+        scores = [0.0] * len(blobs)
+        if valid_slices:
+            matrix = np.frombuffer(b"".join(valid_slices), dtype=np.float32).reshape(len(valid_slices), dim)
+            q_arr = np.asarray(q_vec, dtype=np.float32)
+            dots = matrix @ q_arr
+            for pos, idx in enumerate(valid_indices):
+                scores[idx] = float(dots[pos])
+        return scores
+    except Exception:
+        scores = []
+        for blob in blobs:
+            vec = unpack_vector(blob, dim)
+            scores.append(cosine_similarity(q_vec, vec) if len(vec) == dim else 0.0)
+        return scores

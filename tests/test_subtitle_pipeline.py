@@ -130,6 +130,11 @@ class SubtitleGroupingTests(unittest.TestCase):
                 state TEXT NOT NULL DEFAULT 'confirmed',
                 PRIMARY KEY (media_id, tag, source)
             );
+            CREATE TABLE media_subtitle_chunks (
+                media_id INTEGER, chunk_index INTEGER, start_seconds REAL, end_seconds REAL,
+                text TEXT, dim INTEGER, vector BLOB
+            );
+            INSERT INTO media_subtitle_chunks (media_id, text) VALUES (1, 'previous');
             CREATE TABLE media_operations (
                 id INTEGER PRIMARY KEY,
                 media_id INTEGER,
@@ -150,6 +155,7 @@ class SubtitleGroupingTests(unittest.TestCase):
                 metadata.save_transcript(conn, 1, result, "small", include_text_tags=False)
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM media_transcripts").fetchone()[0], 0)
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM media_operations").fetchone()[0], 0)
+        self.assertEqual([row[0] for row in conn.execute("SELECT text FROM media_subtitle_chunks")], ["previous"])
         conn.close()
 
 

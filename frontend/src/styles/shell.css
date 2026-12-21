@@ -1,0 +1,218 @@
+/* Minimalist Gallery Design System — App Shell, Sidebar, Header, Login */
+
+main {
+  min-height: 100vh;
+  display: grid;
+  grid-template-columns: 232px minmax(0, 1fr);
+  background: var(--bg);
+}
+
+/* Sidebar */
+.appSidebar {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  padding: 18px 12px 14px;
+  background: var(--sidebar);
+  border-right: 1px solid var(--hairline);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 10px 20px;
+}
+.brandMark {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+}
+.appLogo {
+  display: block;
+}
+.brand strong {
+  display: block;
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  color: var(--text);
+  line-height: 1.2;
+}
+.brand small {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+nav {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  flex: 1;
+}
+.navGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.navGroupLabel {
+  padding: 0 10px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+nav button {
+  width: 100%;
+  min-height: 34px;
+  padding: 0 10px;
+  justify-content: flex-start;
+  gap: 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--soft);
+  font-size: 13px;
+  font-weight: 500;
+}
+nav button svg {
+  color: var(--muted);
+  flex-shrink: 0;
+  transition: color 150ms var(--ease);
+}
+nav button:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+nav button:hover:not(:disabled) svg {
+  color: var(--text);
+}
+nav button.active {
+  background: var(--accent-soft);
+  color: var(--text);
+  font-weight: 600;
+}
+nav button.active svg {
+  color: var(--accent-text);
+}
+
+.sidebarFooter {
+  margin-top: 16px;
+  padding: 12px 10px 4px;
+  border-top: 1px solid var(--hairline);
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.sidebarFooter strong {
+  display: block;
+  color: var(--soft);
+  font-weight: 500;
+  margin-bottom: 2px;
+}
+
+/* Main Content Area */
+.content {
+  padding: 24px 32px 48px;
+  max-width: 1720px;
+  width: 100%;
+  min-width: 0;
+}
+
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding-bottom: 16px;
+  margin-bottom: 24px;
+  border-bottom: 1px solid var(--hairline);
+  min-width: 0;
+}
+
+.pageTitle {
+  min-width: 0;
+  flex: 1;
+}
+.pageTitle h1 {
+  color: var(--text);
+}
+.pageTitle p {
+  margin-top: 4px;
+  font-size: 13px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.headerActions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+/* Mobile Header & Drawer Scrim */
+.mobileTopBar,
+.navScrim {
+  display: none;
+}
+
+/* Login Screen */
+.loginShell {
+  min-height: 100vh;
+  display: grid;
+  grid-template-columns: 1fr;
+  place-items: center;
+  padding: 24px;
+  background: var(--bg);
+}
+.loginPanel {
+  width: min(400px, 100%);
+  display: grid;
+  gap: 16px;
+  padding: 32px 28px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-xl);
+  background: var(--surface);
+  box-shadow: var(--shadow-modal);
+}
+.loginPanel .brand {
+  padding: 0 0 8px;
+}
+.loginPanel h1 {
+  font-size: 20px;
+}
+.loginForm {
+  display: grid;
+  gap: 12px;
+}
+.loginForm label {
+  display: grid;
+  gap: 6px;
+  color: var(--soft);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.loginForm button[type="submit"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+  width: 100%;
+  margin-top: 4px;
+  min-height: 40px;
+}
+.loginForm button[type="submit"]:hover:not(:disabled) {
+  background: #2563eb;
+  border-color: #2563eb;
+}

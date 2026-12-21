@@ -105,7 +105,7 @@ export function Empty({ label }) {
 }
 
 export function displayVersion(version) {
-  return version?.version || 'v2.0.0';
+  return version?.version || 'v2.1.0';
 }
 
 export function buildLabel(version, t) {
@@ -114,27 +114,13 @@ export function buildLabel(version, t) {
   return `${t.build} ${String(build).slice(0, 7)}`;
 }
 
-export function AppLogo({ size = 42 }) {
+export function AppLogo({ size = 34 }) {
   return (
-    <svg className="appLogo" width={size} height={size} viewBox="0 0 48 48" role="img" aria-label="TG Media Manager logo">
-      <defs>
-        <linearGradient id="tgmmLogoGradient" x1="8" y1="7" x2="42" y2="42" gradientUnits="userSpaceOnUse">
-          <stop offset="0" stopColor="#7c8cff" />
-          <stop offset=".52" stopColor="#4fa9ff" />
-          <stop offset="1" stopColor="#5ee6cf" />
-        </linearGradient>
-        <filter id="tgmmLogoGlow" x="-35%" y="-35%" width="170%" height="170%" colorInterpolationFilters="sRGB">
-          <feGaussianBlur stdDeviation="3.2" result="blur" />
-          <feMerge>
-            <feMergeNode in="blur" />
-            <feMergeNode in="SourceGraphic" />
-          </feMerge>
-        </filter>
-      </defs>
-      <rect x="4" y="4" width="40" height="40" rx="12" fill="url(#tgmmLogoGradient)" filter="url(#tgmmLogoGlow)" />
-      <path d="M15 18.5c0-2 1.6-3.5 3.5-3.5h11c1.9 0 3.5 1.5 3.5 3.5v11c0 2-1.6 3.5-3.5 3.5h-11c-1.9 0-3.5-1.5-3.5-3.5v-11Z" fill="none" stroke="white" strokeWidth="2.7" />
-      <path d="M20 24h8M24 20v8" stroke="white" strokeWidth="2.7" strokeLinecap="round" />
-      <path d="M14 23h-3.5M37.5 23H34M14 27h-3.5M37.5 27H34" stroke="white" strokeWidth="2.4" strokeLinecap="round" opacity=".82" />
+    <svg className="appLogo" width={size} height={size} viewBox="0 0 36 36" role="img" aria-label="TG Media Manager logo">
+      <rect x="2" y="2" width="32" height="32" rx="9" fill="#3b82f6" />
+      <rect x="9" y="10" width="18" height="16" rx="4" fill="none" stroke="#ffffff" strokeWidth="2.2" />
+      <circle cx="14.5" cy="15.5" r="2" fill="#ffffff" />
+      <path d="M9.5 23.5l5.2-4.8 4.2 3.8 2.8-2.6 4.8 4.1" fill="none" stroke="#ffffff" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
     </svg>
   );
 }
@@ -207,7 +193,7 @@ export const MediaThumbImage = React.memo(function MediaThumbImage({ item, class
           onError={() => setFailed(true)}
         />
       ) : <div className="thumbFallback">{badge}</div>}
-      <span className="thumbKind">{badge}</span>
+      {(label || item.media_type === 'video') && <span className="thumbKind">{badge}</span>}
       {(durationLabel || resolutionLabel || isFavorite) && (
         <div className="thumbBadges" aria-hidden="true">
           {resolutionLabel && <span className="thumbBadge thumbResolution">{resolutionLabel}</span>}

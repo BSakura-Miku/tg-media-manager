@@ -8,11 +8,13 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Callable
 
-from .catalog import media_query
+from .catalog import apply_media_exclusions, media_query
 from .db import connect, init_db
 from .similarity import dhash
+from .subtitle_index import chunk_transcript_segments as chunk_transcript_segments, replace_chunks
 from .sources import category_for_tag, output_root
 from .vectors import (
+    batch_cosine_scores,
     cosine_similarity,
     hash_bits_vector,
     hashed_text_vector,
@@ -876,6 +878,15 @@ def clip_embedding_for_media(root: Path, row: dict, vision_embeddings: dict[str,
     return clip_embedding_record_for_media(root, row, vision_embeddings)[0]
 
 
+def _format_cue_mmss(seconds: float) -> str:
+    total = max(0, int(round(float(seconds or 0))))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
 def rebuild_semantic_index(
     root: Path | None = None,
     progress: Callable[[str, int, int, str], None] | None = None,
@@ -934,9 +945,10 @@ def rebuild_semantic_index(
             ]
             if mode in {"all", "text"}:
                 transcript_row = conn.execute(
-                    "SELECT text FROM media_transcripts WHERE media_id=?", (row["id"],)
+                    "SELECT text, segments_json FROM media_transcripts WHERE media_id=?", (row["id"],)
                 ).fetchone()
                 transcript = str(transcript_row["text"] or "") if transcript_row else ""
+                segments_json = str(transcript_row["segments_json"] or "[]") if transcript_row else "[]"
                 text = media_semantic_text(row, tags, transcript)
                 if text.strip():
                     stored_text = text[:4000]
@@ -1023,6 +1035,7 @@ def rebuild_semantic_index(
                         "DELETE FROM media_embeddings WHERE media_id=? AND kind='subtitle'",
                         (row["id"],),
                     )
+                replace_chunks(conn, row["id"], segments_json)
             if mode in {"all", "vision"}:
                 visual_sig = visual_signature_for_media(root, row, conn)
                 visual_vector = hash_bits_vector(visual_sig)
@@ -1100,12 +1113,20 @@ def semantic_media_search(
     max_duration: float | None = None,
     resolution: str = "",
     limit: int = 80,
+    offset: int = 0,
     intent: dict | None = None,
+    fallback_q: str | None = None,
     _relax_must_on_empty: bool = False,
 ) -> dict:
     query = q.strip()
+    safe_offset = max(0, int(offset or 0))
+    excluded = [str(term).strip() for term in (intent or {}).get("exclude_terms") or []]
+    for tag_name in (intent or {}).get("exclude") or []:
+        if str(tag_name).strip():
+            excluded.extend(intent_tag_terms(str(tag_name).strip()))
+    exclude_terms = tuple(excluded)
     if not query:
-        return media_query(limit=limit)
+        return media_query(limit=limit, offset=safe_offset, exclude_terms=exclude_terms)
     hash_query_vector = hashed_text_vector(query)
     bge_query_vector = bge_text_vector(query)
     clip_query_vector, clip_query_model = openclip_text_vector(query)
@@ -1150,11 +1171,12 @@ def semantic_media_search(
     if resolution:
         clauses.append("(m.resolution LIKE ? OR m.quality LIKE ?)")
         params.extend([f"%{resolution}%", f"%{resolution}%"])
-    where = f"WHERE {' AND '.join(clauses)}"
     with connect() as conn:
+        apply_media_exclusions(conn, clauses, exclude_terms)
+        where = f"WHERE {' AND '.join(clauses)}"
         cursor = conn.execute(
             f"""
-            SELECT e.media_id, e.kind, e.model, e.dim, e.vector, m.*,
+            SELECT e.media_id, e.kind, e.model, e.dim, e.vector, e.text, m.*,
                    (SELECT GROUP_CONCAT(t.tag, ',') FROM media_tags t WHERE t.media_id=m.id AND t.state != 'rejected') AS tags
             FROM media_items m
             JOIN media_embeddings e ON e.media_id=m.id
@@ -1167,79 +1189,147 @@ def semantic_media_search(
         weights = {"bge_text": 1.15, "text": 1.0, "subtitle": 0.9, "tag": 1.05, "clip_image": 1.1}
         preferred_tags = [str(item).strip() for item in ((intent or {}).get("prefer") or []) if str(item).strip()]
         must_tags = [str(item).strip() for item in ((intent or {}).get("must") or []) if str(item).strip()]
-        excluded_tags = [str(item).strip() for item in ((intent or {}).get("exclude") or []) if str(item).strip()]
-        excluded_terms = [
-            str(item).strip().lower() for item in ((intent or {}).get("exclude_terms") or []) if str(item).strip()
-        ]
         while True:
             batch = cursor.fetchmany(500)
             if not batch:
                 break
+            grouped: dict[tuple[str, int], list[dict]] = defaultdict(list)
             for row in batch:
                 data = dict(row)
                 kind = str(data.get("kind") or "")
-                item_tags = [part.strip() for part in str(data.get("tags") or "").split(",") if part.strip()]
-                if excluded_tags and any(intent_tag_matches(excluded, data) for excluded in excluded_tags):
-                    continue
-                item_search_text = " ".join(
-                    [
-                        str(data.get("filename") or ""),
-                        str(data.get("original_name") or ""),
-                        str(data.get("relative_path") or ""),
-                        str(data.get("author") or ""),
-                        str(data.get("person") or ""),
-                        str(data.get("scene") or ""),
-                        str(data.get("tags") or ""),
-                        str(data.get("text") or ""),
-                    ]
-                ).lower()
-                if excluded_terms and any(term in item_search_text for term in excluded_terms):
-                    continue
-                vector = unpack_vector(data.pop("vector", None), int(data.get("dim") or 0))
+                dim = int(data.get("dim") or 0)
+                grouped[(kind, dim)].append(data)
+            for (kind, dim), items in grouped.items():
                 if kind == "bge_text":
                     query_vector = bge_query_vector
                 elif kind == "clip_image":
-                    query_vector = (
-                        clip_query_vector
-                        if clip_query_vector
-                        and (not clip_query_model or data.get("model") in {clip_query_model, "openclip-local"})
-                        else []
-                    )
+                    query_vector = clip_query_vector
                 else:
                     query_vector = hash_query_vector
-                if not query_vector or len(query_vector) != len(vector):
+                if not query_vector or len(query_vector) != dim:
                     continue
-                score = cosine_similarity(query_vector, vector) * weights.get(kind, 1.0)
-                preferred_hits = [tag_name for tag_name in preferred_tags if intent_tag_matches(tag_name, data)]
-                must_hits = [tag_name for tag_name in must_tags if intent_tag_matches(tag_name, data)]
-                if must_tags and len(must_hits) != len(must_tags):
-                    continue
-                if preferred_hits:
-                    score += min(0.28, 0.07 * len(preferred_hits))
-                if must_hits:
-                    score += min(0.36, 0.12 * len(must_hits))
-                if tag:
-                    score += 0.08
-                if author:
-                    score += 0.05
-                media_id = int(data["media_id"])
-                reasons = semantic_match_reasons(data, query, score, kind)
-                if preferred_hits:
-                    reasons.append("AI意图命中: " + ",".join(preferred_hits[:3]))
-                if must_hits:
-                    reasons.append("强意图命中: " + ",".join(must_hits[:3]))
-                if score > scores.get(media_id, (-2.0, {}, []))[0]:
-                    scores[media_id] = (score, data, reasons[:5])
+                blobs = [item.pop("vector", None) for item in items]
+                raw_scores = batch_cosine_scores(query_vector, blobs, dim)
+                weight = weights.get(kind, 1.0)
+                for data, raw_score in zip(items, raw_scores):
+                    if kind == "clip_image" and clip_query_model and data.get("model") not in {clip_query_model, "openclip-local"}:
+                        continue
+                    score = raw_score * weight
+                    preferred_hits = [tag_name for tag_name in preferred_tags if intent_tag_matches(tag_name, data)]
+                    must_hits = [tag_name for tag_name in must_tags if intent_tag_matches(tag_name, data)]
+                    if must_tags and len(must_hits) != len(must_tags):
+                        continue
+                    if preferred_hits:
+                        score += min(0.28, 0.07 * len(preferred_hits))
+                    if must_hits:
+                        score += min(0.36, 0.12 * len(must_hits))
+                    if tag:
+                        score += 0.08
+                    if author:
+                        score += 0.05
+                    media_id = int(data["media_id"])
+                    reasons = semantic_match_reasons(data, query, score, kind)
+                    if preferred_hits:
+                        reasons.append("AI意图命中: " + ",".join(preferred_hits[:3]))
+                    if must_hits:
+                        reasons.append("强意图命中: " + ",".join(must_hits[:3]))
+                    if score > scores.get(media_id, (-2.0, {}, []))[0]:
+                        scores[media_id] = (score, data, reasons[:5])
         minimum_score = float(os.environ.get("SEMANTIC_SEARCH_MIN_SCORE", "0.16"))
+        chunk_matches: dict[int, tuple[float, dict]] = {}
+        try:
+            chunk_cursor = conn.execute(
+                f"""
+                SELECT c.media_id, c.start_seconds, c.end_seconds, c.text, c.dim, c.vector
+                FROM media_subtitle_chunks c
+                JOIN media_items m ON m.id=c.media_id
+                {where}
+                """,
+                params,
+            )
+            while True:
+                cbatch = chunk_cursor.fetchmany(500)
+                if not cbatch:
+                    break
+                cgrouped: dict[int, list[dict]] = defaultdict(list)
+                for crow in cbatch:
+                    cdata = dict(crow)
+                    cgrouped[int(cdata.get("dim") or 0)].append(cdata)
+                for cdim, citems in cgrouped.items():
+                    if not hash_query_vector or len(hash_query_vector) != cdim:
+                        continue
+                    cblobs = [item.pop("vector", None) for item in citems]
+                    cscores = batch_cosine_scores(hash_query_vector, cblobs, cdim)
+                    for cdata, cscore in zip(citems, cscores):
+                        weighted = cscore * 0.95
+                        if weighted <= 0.15:
+                            continue
+                        mid = int(cdata["media_id"])
+                        if weighted > chunk_matches.get(mid, (-1.0, {}))[0]:
+                            chunk_matches[mid] = (
+                                weighted,
+                                {
+                                    "start_seconds": float(cdata.get("start_seconds") or 0.0),
+                                    "end_seconds": float(cdata.get("end_seconds") or 0.0),
+                                    "snippet": str(cdata.get("text") or "")[:120],
+                                },
+                            )
+        except Exception:
+            chunk_matches = {}
+        if chunk_matches:
+            missing_ids = [mid for mid in chunk_matches if mid not in scores]
+            if missing_ids:
+                for start_idx in range(0, len(missing_ids), 200):
+                    id_slice = missing_ids[start_idx : start_idx + 200]
+                    placeholders = ",".join("?" for _ in id_slice)
+                    for row in conn.execute(
+                        f"""
+                        SELECT m.*,
+                               (SELECT GROUP_CONCAT(t.tag, ',') FROM media_tags t WHERE t.media_id=m.id AND t.state != 'rejected') AS tags
+                        FROM media_items m
+                        {where} AND m.id IN ({placeholders})
+                        """,
+                        [*params, *id_slice],
+                    ).fetchall():
+                        mdata = dict(row)
+                        mid = int(mdata["id"])
+                        cscore, cmeta = chunk_matches[mid]
+                        preferred_hits = [tag_name for tag_name in preferred_tags if intent_tag_matches(tag_name, mdata)]
+                        must_hits = [tag_name for tag_name in must_tags if intent_tag_matches(tag_name, mdata)]
+                        if must_tags and len(must_hits) != len(must_tags):
+                            continue
+                        total_score = cscore + (min(0.28, 0.07 * len(preferred_hits)) if preferred_hits else 0.0) + (min(0.36, 0.12 * len(must_hits)) if must_hits else 0.0)
+                        if tag:
+                            total_score += 0.08
+                        if author:
+                            total_score += 0.05
+                        mdata["matched_timestamp"] = cmeta
+                        reasons = [f"字幕命中 {_format_cue_mmss(cmeta['start_seconds'])}"]
+                        if preferred_hits:
+                            reasons.append("AI意图命中: " + ",".join(preferred_hits[:3]))
+                        scores[mid] = (total_score, mdata, reasons[:5])
+            for mid, (cscore, cmeta) in chunk_matches.items():
+                if mid not in scores:
+                    continue
+                old_score, old_data, old_reasons = scores[mid]
+                if "matched_timestamp" in old_data:
+                    continue
+                new_score = max(old_score, cscore)
+                old_data["matched_timestamp"] = cmeta
+                cue_reason = f"字幕命中 {_format_cue_mmss(cmeta['start_seconds'])}"
+                if cue_reason not in old_reasons:
+                    old_reasons = [*old_reasons[:4], cue_reason]
+                scores[mid] = (new_score, old_data, old_reasons)
+        all_matches: list[dict] = []
         for score, data, reasons in sorted(scores.values(), key=lambda item: item[0], reverse=True):
             if score < minimum_score:
                 continue
             data["semantic_score"] = round(score, 6)
             data["match_reasons"] = reasons
-            rows_out.append(data)
-            if len(rows_out) >= limit:
-                break
-    if not rows_out and must_tags and _relax_must_on_empty:
+            all_matches.append(data)
+        total = len(all_matches)
+        rows_out = all_matches[safe_offset : safe_offset + limit]
+    if not all_matches and must_tags and _relax_must_on_empty:
         relaxed_intent = dict(intent or {})
         relaxed_intent["must"] = []
         relaxed = semantic_media_search(
@@ -1254,14 +1344,18 @@ def semantic_media_search(
             max_duration=max_duration,
             resolution=resolution,
             limit=limit,
+            offset=safe_offset,
             intent=relaxed_intent,
+            fallback_q=fallback_q,
             _relax_must_on_empty=False,
         )
         relaxed["relaxed_must"] = must_tags
         return relaxed
-    if not rows_out:
+    if not all_matches:
+        raw_fallback = (fallback_q if fallback_q is not None else query).strip()
         return media_query(
-            q=query,
+            q=raw_fallback,
+            exclude_terms=exclude_terms,
             media_type=media_type,
             tag=tag,
             author=author,
@@ -1272,11 +1366,12 @@ def semantic_media_search(
             max_duration=max_duration,
             resolution=resolution,
             limit=limit,
+            offset=safe_offset,
         )
     return {
-        "total": len(rows_out),
+        "total": total,
         "limit": limit,
-        "offset": 0,
+        "offset": safe_offset,
         "semantic": True,
         "query": query,
         "understanding": intent or {},

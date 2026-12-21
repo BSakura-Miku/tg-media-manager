@@ -36,9 +36,10 @@ from .vision import import_vision_outputs
 
 
 def upsert_media(
-    conn, root: Path, path: Path, media_type: str, manifest: dict, applied: dict, index=None, signature=""
+    conn, root: Path, path: Path, media_type: str, manifest: dict, applied: dict,
+    index=None, signature="", *, file_stat: os.stat_result | None = None,
 ) -> int:
-    stat = path.stat()
+    stat = file_stat if file_stat is not None else path.stat()
     rel_path = safe_relative(root, path)
     parsed = parse_filename(path.name, path)
     width = int(float(manifest["width"])) if manifest.get("width") else None
@@ -171,7 +172,11 @@ def upsert_media(
 
 
 def rebuild_metadata_index(
-    root: Path | None = None, progress: ProgressCallback | None = None, cancel_check: CancelCheck | None = None
+    root: Path | None = None,
+    progress: ProgressCallback | None = None,
+    cancel_check: CancelCheck | None = None,
+    *,
+    allow_shrink: bool = False,
 ) -> dict:
     init_db()
     root = root or output_root()
@@ -179,7 +184,7 @@ def rebuild_metadata_index(
         operations.reconcile(
             root, source_root=Path(get_settings().get("media_root") or os.getenv("MEDIA_ROOT") or root)
         )
-        return _rebuild(root, progress, cancel_check)
+        return _rebuild(root, progress, cancel_check, allow_shrink=allow_shrink)
 
 
 def reconcile_renames(root, entries):
@@ -203,21 +208,28 @@ def reconcile_renames(root, entries):
     sizes = {k[0] for k in missing}
     for name in paths - old.keys():
         path = Path(name)
-        size = path.stat().st_size
-        if size in sizes:
-            candidates[(size, sha256_file(path))].append(path)
+        try:
+            size = path.stat().st_size
+            if size in sizes:
+                candidates[(size, sha256_file(path))].append(path)
+        except FileNotFoundError:
+            continue
     with connect() as conn:
         for key, rows in missing.items():
             if len(rows) != 1 or len(candidates[key]) != 1:
                 continue
             row, path = rows[0], candidates[key][0]
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                continue
             conn.execute(
                 """UPDATE media_items SET path=?,mtime=?,mtime_ns=?,relative_path=?,filename=?
                          WHERE id=? AND path=?""",
                 (
                     str(path),
-                    path.stat().st_mtime,
-                    path.stat().st_mtime_ns,
+                    stat.st_mtime,
+                    stat.st_mtime_ns,
                     str(path.relative_to(root)),
                     path.name,
                     row["id"],
@@ -230,7 +242,17 @@ def reconcile_renames(root, entries):
             )
 
 
-def _rebuild(root, progress, cancel_check):
+def _check_scan_count(previous: int, total: int, *, allow_shrink: bool = False) -> str:
+    if previous and not total:
+        raise RuntimeError("Scan count dropped to zero in an indexed library; verify the mount before retrying")
+    if previous and total < previous * 0.75:
+        if allow_shrink:
+            return f"Scan count dropped from {previous} to {total}; proceeded because allow_shrink=True"
+        raise RuntimeError("Scan count dropped by more than 25%; verify mount before reconciliation")
+    return ""
+
+
+def _rebuild(root, progress, cancel_check, *, allow_shrink: bool = False):
     with connect() as conn:
         previous = conn.execute(
             "SELECT COUNT(*) FROM media_items WHERE root=? AND missing_since IS NULL", (str(root),)
@@ -241,8 +263,10 @@ def _rebuild(root, progress, cancel_check):
     started = time.time()
     entries = list(iter_media_files(root))
     total = len(entries)
-    if previous and total < previous * 0.75:
-        raise RuntimeError("Scan count dropped by more than 25%; verify mount before reconciliation")
+    warnings: list[str] = []
+    shrink_warning = _check_scan_count(previous, total, allow_shrink=allow_shrink)
+    if shrink_warning:
+        warnings.append(shrink_warning)
     if previous:
         day = time.strftime("%Y-%m-%d")
         if get_settings().get("snapshot_day") != day:
@@ -285,17 +309,26 @@ def _rebuild(root, progress, cancel_check):
                 rel_path = safe_relative(root, path)
                 applied = sources.moves.get(rel_path, {})
                 manifest = sources.originals.get(applied.get("original_path", rel_path), {})
-                stat = path.stat()
+                try:
+                    stat = path.stat()
+                except FileNotFoundError:
+                    continue
                 fingerprint = (rel_path, stat.st_size, stat.st_mtime_ns, manifest, applied)
                 signature = hashlib.sha256(repr(fingerprint).encode()).hexdigest()
                 if signatures.get(str(path)) != signature:
-                    upsert_media(conn, root, path, media_type, manifest, applied, sources, signature)
+                    upsert_media(
+                        conn, root, path, media_type, manifest, applied, sources, signature, file_stat=stat
+                    )
                     changed += 1
                 seen_paths.add(str(path))
                 indexed += 1
                 last_rel_path = rel_path
         if progress:
             progress("index-metadata", indexed, total, last_rel_path)
+    # Files can disappear between enumeration and processing. Recheck before hiding anything.
+    post_warning = _check_scan_count(previous, len(seen_paths), allow_shrink=allow_shrink)
+    if post_warning and post_warning not in warnings:
+        warnings.append(post_warning)
     with connect() as conn:
         if check_library(root, previous) != identity:
             raise RuntimeError("Library changed during scan")
@@ -332,9 +365,11 @@ def _rebuild(root, progress, cancel_check):
     return {
         "indexed": indexed,
         "changed": changed,
-        "unchanged": total - changed,
+        "unchanged": indexed - changed,
+        "disappeared": total - indexed,
         "total": total,
         "vision": vision,
+        "warnings": warnings,
         "root": str(root),
         "elapsed_seconds": round(time.time() - started, 3),
     }
@@ -652,7 +687,7 @@ def backfill_media_metadata(
                     """,
                     (width, height, duration, resolution, resolution, media_id),
                 )
-            if sha256 or hash8:
+            if sha256 != str(row["sha256"] or "") or hash8 != str(row["hash8"] or ""):
                 conn.execute(
                     "UPDATE media_items SET sha256=?, hash8=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
                     (sha256, hash8, media_id),

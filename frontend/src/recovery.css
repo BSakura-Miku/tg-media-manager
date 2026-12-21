@@ -1,11 +1,12 @@
-.recovery { display: grid; gap: 18px; min-width: 0; }
-.recovery .panel { min-width: 0; }
-.recovery h2, .recoveryRow, .recovery button { display: flex; align-items: center; gap: 10px; }
-.recovery h2 { margin: 0 0 16px; }
-.recovery dl { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); }
-.recovery dd { margin: 6px 0 0; font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; }
-.recovery dt, .recovery small, .recovery p { color: var(--muted); }
-.recoveryRow { justify-content: space-between; padding: 14px 0; border-top: 1px solid var(--hairline); }
-.recoveryRow span { min-width: 0; overflow-wrap: anywhere; }
-.recoveryRow small { display: block; margin-top: 4px; }
+.recovery { display: grid; gap: 16px; min-width: 0; }
+.recovery .panel { min-width: 0; margin-bottom: 0; }
+.recovery h2, .recoveryRow, .recovery button { display: flex; align-items: center; gap: 8px; }
+.recovery h2 { margin: 0 0 14px; font-size: 15px; }
+.recovery dl { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); margin: 0 0 12px; }
+.recovery dd { margin: 4px 0 0; font-size: 24px; font-weight: 650; font-variant-numeric: tabular-nums; color: var(--text); }
+.recovery dt { font-size: 12px; color: var(--muted); }
+.recovery small, .recovery p { color: var(--muted); }
+.recoveryRow { justify-content: space-between; gap: 12px; padding: 12px 0; border-top: 1px solid var(--hairline); flex-wrap: wrap; }
+.recoveryRow span { min-width: 0; overflow-wrap: anywhere; font-size: 13px; }
+.recoveryRow small { display: block; margin-top: 3px; font-size: 11.5px; }
 .recoveryRow button, .recoveryRow strong { flex-shrink: 0; }

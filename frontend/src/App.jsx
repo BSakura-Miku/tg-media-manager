@@ -132,8 +132,9 @@ export function App() {
     );
   }
 
-  function loadDiagnostics() {
-    return runLatestRequest('diagnostics', signal => api('/api/diagnostics', { signal }), setDiagnostics);
+  function loadDiagnostics(forceRefresh = false) {
+    const url = forceRefresh ? '/api/diagnostics?refresh=true' : '/api/diagnostics';
+    return runLatestRequest('diagnostics', signal => api(url, { signal }), setDiagnostics);
   }
 
   function loadMonitor() {
@@ -186,7 +187,7 @@ export function App() {
     if (active === 'recovery') refreshStatus();
     else if (active === 'dashboard') tasks.push(loadSummary(), loadJobs(), loadTagGraph(), loadMedia({ limit: 12, offset: 0 }));
     else if (active === 'jobs' || active === 'logs') tasks.push(loadJobs());
-    else if (active === 'quickFind') tasks.push(loadSavedSearches(), loadMedia({ limit: MEDIA_PAGE_SIZE, offset: 0 }));
+    else if (active === 'quickFind') tasks.push(loadSavedSearches(), loadMedia({ ...mediaFilters, limit: MEDIA_PAGE_SIZE, offset: Number(mediaResults.offset || 0) }));
     else if (active === 'library') tasks.push(loadMedia({ ...mediaFilters, limit: MEDIA_PAGE_SIZE, offset: 0 }), loadSimilarity());
     else if (active === 'tagGraph') tasks.push(loadTagGraph());
     else if (active === 'randomFlow' && !(randomResults.items || []).length) tasks.push(loadRandomMedia({ limit: MEDIA_PAGE_SIZE, offset: 0, seed: 0 }));
@@ -426,7 +427,6 @@ export function App() {
       semantic: filters.semantic ? 'true' : '',
       randomize: params.randomize ? 'true' : '',
       seed: String(params.seed || 0),
-      after_id: params.append ? randomResults.items?.at(-1)?.id : undefined,
       limit: String(params.limit || MEDIA_PAGE_SIZE),
       offset: String(params.offset || 0),
     });
@@ -756,29 +756,25 @@ export function App() {
             </div>
           ))}
         </nav>
+        {summary?.root && (
+          <div className="sidebarFooter">
+            <strong>{t.localOnly || 'Local library'}</strong>
+            <span>{summary.root}{summary.output_root && summary.output_root !== summary.root ? ` → ${summary.output_root}` : ''}</span>
+          </div>
+        )}
       </aside>
 
       <section className="content">
         <header>
           <div className="pageTitle">
-            <span>{summary?.root || '/media'} {summary?.output_root && summary.output_root !== summary.root ? `→ ${summary.output_root}` : ''}</span>
             <h1>{t[active] || t.title}</h1>
             {pageDescription && <p>{pageDescription}</p>}
           </div>
           <div className="headerActions">
-            <form className="searchForm" onSubmit={runSearch}>
-              <select value={source} onChange={event => setSource(event.target.value)} title="Search source" aria-label="Search source">
-                {['all', 'manifest', 'move_plan', 'applied', 'filename_words', 'filename_analysis', 'face_groups', 'face_merge_suggestions', 'vision_labels', 'vision_move_plan', 'organized_duplicates'].map(item => <option value={item} key={item}>{t[item] || item}</option>)}
-              </select>
-              <input value={query} onChange={event => setQuery(event.target.value)} placeholder={t.searchPlaceholder} aria-label={t.searchPlaceholder} />
-              <button type="submit" title="Search" aria-label="Search" disabled={searchLoading}><Search size={16} /></button>
-            </form>
-            <button className="iconButton" title={t.recentLogs} onClick={() => setActive('logs')}><Bell size={18} /></button>
-            <button className="iconButton" title={t.lockAction} onClick={lockPrivacy}><LockKeyhole size={18} /></button>
-            <button className="iconButton" title={t.viewSwitcher} onClick={() => setActive('library')}><Grid3X3 size={18} /></button>
-            <button className="iconButton" onClick={() => setLanguage(language === 'zh-CN' ? 'en' : 'zh-CN')} title={t.language}><Languages size={18} /></button>
-            <button className="iconButton" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} title="Theme">{theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}</button>
-            <button className="iconButton" onClick={() => refreshActivePage().catch(exc => setError(exc.message))} title="Refresh"><RefreshCw size={18} /></button>
+            <button className="iconButton" title={t.lockAction} aria-label={t.lockAction} onClick={lockPrivacy}><LockKeyhole size={17} /></button>
+            <button className="iconButton" onClick={() => setLanguage(language === 'zh-CN' ? 'en' : 'zh-CN')} title={t.language} aria-label={t.language}><Languages size={17} /></button>
+            <button className="iconButton" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} title="Theme" aria-label="Theme">{theme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}</button>
+            <button className="iconButton" onClick={() => refreshActivePage().catch(exc => setError(exc.message))} title="Refresh" aria-label="Refresh"><RefreshCw size={17} /></button>
           </div>
         </header>
 
@@ -794,6 +790,8 @@ export function App() {
               mediaResults={mediaResults}
               tagGraph={tagGraph}
               loadMedia={loadMedia}
+              onDeleted={removeMediaFromLists}
+              onPatched={patchMediaInLists}
               openJob={openJob}
               setActive={setActive}
               t={t}
@@ -811,7 +809,7 @@ export function App() {
 
         {active === 'jobs' && <section className="twoCol jobsLayout"><JobsPanel jobs={jobs} selectedJobId={selectedJob?.id} openJob={openJob} t={t} /><LogPanel selectedJob={selectedJob} jobLog={jobLog} start={start} cancelJob={cancelJob} cancelingJobId={cancelingJobId} hasRunning={hasRunning} busy={busy} setActive={setActive} t={t} /></section>}
         {active === 'quickFind' && <QuickFindPanel mediaResults={mediaResults} mediaFilters={mediaFilters} savedSearches={savedSearches} saveSearch={saveSearch} deleteSavedSearch={deleteSavedSearch} loadMedia={loadMedia} onDeleted={removeMediaFromLists} onPatched={patchMediaInLists} mediaZoom={mediaZoom} setMediaZoom={setMediaZoom} t={t} />}
-        {active === 'library' && <LibraryPanel results={results} mediaResults={mediaResults} mediaFilters={mediaFilters} similarityResults={similarityResults} loadMedia={loadMedia} loadSimilarity={loadSimilarity} start={start} performSearch={performSearch} setQuery={setQuery} setSource={setSource} onDeleted={removeMediaFromLists} onPatched={patchMediaInLists} mediaZoom={mediaZoom} setMediaZoom={setMediaZoom} t={t} />}
+        {active === 'library' && <LibraryPanel results={results} mediaResults={mediaResults} mediaFilters={mediaFilters} similarityResults={similarityResults} loadMedia={loadMedia} loadSimilarity={loadSimilarity} start={start} performSearch={performSearch} source={source} query={query} searchLoading={searchLoading} setQuery={setQuery} setSource={setSource} onDeleted={removeMediaFromLists} onPatched={patchMediaInLists} mediaZoom={mediaZoom} setMediaZoom={setMediaZoom} t={t} />}
         {active === 'tagGraph' && <TagGraphPanel graph={tagGraph} loadTagGraph={loadTagGraph} openFilteredMedia={openFilteredMedia} t={t} />}
         {active === 'randomFlow' && <RandomFlowPanel mediaResults={randomResults} loadRandomMedia={loadRandomMedia} onDeleted={removeMediaFromLists} onPatched={patchMediaInLists} mediaZoom={mediaZoom} setMediaZoom={setMediaZoom} t={t} />}
         {active === 'models' && <ModelsPanel catalog={models} drafts={modelDrafts} setDrafts={setModelDrafts} manifestDraft={manifestDraft} setManifestDraft={setManifestDraft} modelDraftDirtyRef={modelDraftDirtyRef} manifestDraftDirtyRef={manifestDraftDirtyRef} saveModelSource={saveModelSource} saveManifestSource={saveManifestSource} pullModel={pullModel} deleteModel={deleteModel} start={start} busy={busy || hasRunning} t={t} />}

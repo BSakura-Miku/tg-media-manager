@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Iterable, Mapping
 
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 
 TABLE_COLUMN_MIGRATIONS: dict[str, Mapping[str, str]] = {
@@ -174,6 +174,16 @@ TABLE_COLUMN_MIGRATIONS: dict[str, Mapping[str, str]] = {
         "dim": "INTEGER NOT NULL DEFAULT 0",
         "vector": "BLOB",
         "text": "TEXT NOT NULL DEFAULT ''",
+        "updated_at": "TEXT NOT NULL DEFAULT ''",
+    },
+    "media_subtitle_chunks": {
+        "media_id": "INTEGER NOT NULL DEFAULT 0",
+        "chunk_index": "INTEGER NOT NULL DEFAULT 0",
+        "start_seconds": "REAL NOT NULL DEFAULT 0",
+        "end_seconds": "REAL NOT NULL DEFAULT 0",
+        "text": "TEXT NOT NULL DEFAULT ''",
+        "dim": "INTEGER NOT NULL DEFAULT 0",
+        "vector": "BLOB",
         "updated_at": "TEXT NOT NULL DEFAULT ''",
     },
 }
@@ -543,11 +553,32 @@ def _initialize():
             );
 
             CREATE INDEX IF NOT EXISTS idx_media_embeddings_kind ON media_embeddings(kind);
+
+            CREATE TABLE IF NOT EXISTS media_subtitle_chunks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                media_id INTEGER NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                start_seconds REAL NOT NULL DEFAULT 0,
+                end_seconds REAL NOT NULL DEFAULT 0,
+                text TEXT NOT NULL DEFAULT '',
+                dim INTEGER NOT NULL DEFAULT 0,
+                vector BLOB,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(media_id, chunk_index),
+                FOREIGN KEY (media_id) REFERENCES media_items(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_media_subtitle_chunks_media ON media_subtitle_chunks(media_id);
             """
         )
         from .fulltext import install
 
+        from .subtitle_index import replace_chunks
+
         migrate_schema(conn)
+        # This runs only on creation or upgrade, before publishing schema 10.
+        for row in conn.execute("SELECT media_id,segments_json FROM media_transcripts WHERE segments_json!='[]'"):
+            replace_chunks(conn, row["media_id"], row["segments_json"])
         install(conn)
         conn.execute("""CREATE INDEX IF NOT EXISTS idx_media_page ON media_items
                      (root, risk_state, mtime DESC, id DESC) WHERE missing_since IS NULL""")

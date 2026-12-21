@@ -1,5 +1,5 @@
 x-runtime: &runtime
-  image: ${TG_MEDIA_MANAGER_IMAGE:-tg-media-manager:2.0.0-amd64}
+  image: ${TG_MEDIA_MANAGER_IMAGE:-tg-media-manager:2.1.0-amd64}
   platform: linux/amd64
 
   restart: unless-stopped

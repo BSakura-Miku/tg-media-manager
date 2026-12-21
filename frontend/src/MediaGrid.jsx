@@ -1,6 +1,8 @@
+import { useMediaSelection } from './useMediaSelection.js';
 import React, { useRef, useState, useLayoutEffect, useMemo } from 'react';
-import { masonryColumnCount, distributeMasonryItems } from './appLogic.js';
+import { masonryColumnCount, distributeMasonryItems, stepMediaIndex } from './appLogic.js';
 import { api } from './api.js';
+import { Heart, Play } from 'lucide-react';
 import { Empty, MediaThumbImage } from './shared.jsx';
 import { MediaViewer } from './MediaViewer.jsx';
 
@@ -35,13 +37,11 @@ export function CardBlock({ items, initial, children }) {
 }
 
 export function MediaGrid({ items, mediaZoom, onDeleted, onPatched, t }) {
-  const [selected, setSelected] = useState(null);
-  const [detail, setDetail] = useState(null);
-  const [detailLoading, setDetailLoading] = useState(false);
-  const [detailError, setDetailError] = useState('');
+  const {
+    selected, detail, detailLoading, detailError, selectionKey, open, reloadSelected, close,
+  } = useMediaSelection(onPatched);
   const [columnCount, setColumnCount] = useState(1);
   const gridRef = useRef(null);
-  const requestRef = useRef(0);
   const hasItems = Boolean(items?.length);
   useLayoutEffect(() => {
     const grid = gridRef.current;
@@ -74,61 +74,96 @@ export function MediaGrid({ items, mediaZoom, onDeleted, onPatched, t }) {
     () => new Set((items || []).slice(0, 8).map(item => item.id)),
     [items],
   );
-  async function open(item) {
-    const requestId = requestRef.current + 1;
-    requestRef.current = requestId;
-    setSelected(item);
-    setDetail(null);
-    setDetailError('');
-    setDetailLoading(true);
+  async function toggleCardFavorite(item, event) {
+    event.preventDefault();
+    event.stopPropagation();
+    const nextFavorite = !Boolean(Number(item.favorite || 0));
     try {
-      const data = await api(`/api/media/${item.id}`);
-      if (requestRef.current !== requestId) return;
-      setDetail(data);
-      onPatched?.(data);
-    } catch (exc) {
-      if (requestRef.current === requestId) setDetailError(exc.message);
-    } finally {
-      if (requestRef.current === requestId) setDetailLoading(false);
+      await api(`/api/media/${item.id}/favorite`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ favorite: nextFavorite }),
+      });
+      onPatched?.({ ...item, favorite: nextFavorite ? 1 : 0 });
+    } catch {
+      // Keep card quiet; viewer exposes detailed error banner when opened.
     }
   }
-  async function reloadSelected(mediaId) {
-    const data = await api(`/api/media/${mediaId}`);
-    setDetail(data);
-    setSelected(data);
-    onPatched?.(data);
-    return data;
-  }
+  const prevItem = useMemo(() => (selected ? stepMediaIndex(items, selected.id, -1) : null), [items, selected]);
+  const nextItem = useMemo(() => (selected ? stepMediaIndex(items, selected.id, 1) : null), [items, selected]);
   if (!hasItems) return <Empty label={t.noRows} />;
   return (
     <>
       <div ref={gridRef} className="mediaGrid" style={{ '--media-card-width': `${Number(mediaZoom || 280)}px`, '--media-columns': columnCount }}>
         {columns.map((column, columnIndex) => (
           <VirtualColumn items={column} key={columnIndex}>
-            {item => (
-              <button className="mediaCard" key={item.id} data-media-id={item.id} aria-label={`${item.media_type || 'media'} ${item.filename || item.id}`} onClick={() => open(item)}>
-                <MediaThumbImage item={item} priority={priorityIds.has(item.id)} />
-                <div className="mediaMeta">
-                  <strong>{item.author || item.person || item.filename}</strong>
-                  <p>{item.filename}</p>
-                  {(item.semantic_score || item.match_reasons?.length) && (
-                    <div className="matchReasons">
-                      {item.semantic_score && <span>{t.semanticScore || 'Semantic'} {Number(item.semantic_score).toFixed(2)}</span>}
-                      {(item.match_reasons || []).slice(0, 3).map(reason => <span key={reason}>{reason}</span>)}
+            {item => {
+              const isFav = Boolean(Number(item.favorite || 0));
+              return (
+                <article className="mediaCard" key={item.id} data-media-id={item.id}>
+                  <button
+                    type="button"
+                    className="mediaCardOpen"
+                    aria-label={`${item.media_type || 'media'} ${item.filename || item.id}`}
+                    onClick={() => open(item)}
+                  >
+                    <div className="mediaCardThumbWrap">
+                      <MediaThumbImage item={item} priority={priorityIds.has(item.id)} />
+                      {item.media_type === 'video' && (
+                        <span className="thumbPlayHint" aria-hidden="true">
+                          <Play size={20} fill="currentColor" />
+                        </span>
+                      )}
                     </div>
-                  )}
-                  <div className="faceStats">
-                    <span>{item.media_type}</span>
-                    {item.quality && <span>{item.quality}</span>}
-                    {item.scene && <span>{item.scene}</span>}
-                  </div>
-                </div>
-              </button>
-            )}
+                    <div className="mediaMeta">
+                      <strong>{item.author || item.person || item.filename}</strong>
+                      <p>{item.filename}</p>
+                      {(item.semantic_score || item.match_reasons?.length) && (
+                        <div className="matchReasons">
+                          {item.semantic_score && <span>{t.semanticScore || 'Semantic'} {Number(item.semantic_score).toFixed(2)}</span>}
+                          {(item.match_reasons || []).slice(0, 3).map(reason => <span key={reason}>{reason}</span>)}
+                        </div>
+                      )}
+                      <div className="faceStats">
+                        <span>{item.media_type}</span>
+                        {item.quality && <span>{item.quality}</span>}
+                        {item.scene && <span>{item.scene}</span>}
+                      </div>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    className={`cardQuickFav ${isFav ? 'isFavorite' : ''}`}
+                    onClick={event => toggleCardFavorite(item, event)}
+                    aria-label={isFav ? t.unfavorite : t.favorite}
+                    title={isFav ? t.unfavorite : t.favorite}
+                  >
+                    <Heart size={14} fill={isFav ? 'currentColor' : 'none'} />
+                  </button>
+                </article>
+              );
+            }}
           </VirtualColumn>
         ))}
       </div>
-      {selected && <MediaViewer item={selected} detail={detail} loading={detailLoading} error={detailError} reload={reloadSelected} onDeleted={onDeleted} onPatched={onPatched} close={() => { requestRef.current += 1; setSelected(null); setDetail(null); setDetailError(''); }} t={t} />}
+      {selected && (
+        <MediaViewer
+          key={selectionKey}
+          item={selected}
+          detail={detail}
+          loading={detailLoading}
+          error={detailError}
+          reload={reloadSelected}
+          onDeleted={onDeleted}
+          onPatched={onPatched}
+          hasPrevious={Boolean(prevItem)}
+          hasNext={Boolean(nextItem)}
+          onPrevious={prevItem ? () => open(prevItem) : undefined}
+          onNext={nextItem ? () => open(nextItem) : undefined}
+          close={close}
+          t={t}
+        />
+      )}
     </>
   );
 }

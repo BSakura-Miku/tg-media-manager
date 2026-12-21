@@ -403,18 +403,26 @@ def train_vision_calibrators(root: Path | None = None, min_positive: int = 2) ->
         grouped: dict[tuple[str, str], dict[str, list[list[float]]]] = defaultdict(
             lambda: {"positive": [], "negative": []}
         )
+        rejected_pairs: set[tuple[int, str]] = set()
         for row in feedback:
-            media_path = path_by_id.get(int(row["media_id"]), "")
+            media_id = int(row["media_id"])
+            tag_name = str(row["tag"])
+            if int(row["verdict"]) < 0:
+                rejected_pairs.add((media_id, tag_name))
+            media_path = path_by_id.get(media_id, "")
             embedding_row = embeddings.get(media_path)
             if not embedding_row:
                 continue
             vector = [float(value) for value in embedding_row["embedding"]]
-            key = (row["tag"], row["category"] or category_for_tag(row["tag"]))
+            key = (tag_name, row["category"] or category_for_tag(tag_name))
             if int(row["verdict"]) > 0:
                 grouped[key]["positive"].append(vector)
             else:
                 grouped[key]["negative"].append(vector)
-        conn.execute("DELETE FROM media_tags WHERE source='vision-calibrated'")
+        conn.execute(
+            "DELETE FROM media_tags WHERE source='vision-calibrated' AND media_id IN (SELECT id FROM media_items WHERE root=?)",
+            (str(root),),
+        )
         for (tag, category), samples in grouped.items():
             positives = samples["positive"]
             negatives = samples["negative"]
@@ -448,7 +456,7 @@ def train_vision_calibrators(root: Path | None = None, min_positive: int = 2) ->
             trained += 1
             for media_path, embedding_row in embeddings.items():
                 media_id = media_id_by_path.get(media_path)
-                if not media_id:
+                if not media_id or (media_id, tag) in rejected_pairs:
                     continue
                 vector = [float(value) for value in embedding_row["embedding"]]
                 score = calibrated_probability(vector, positive_mean, negative_mean)
@@ -482,7 +490,14 @@ def train_vision_calibrators(root: Path | None = None, min_positive: int = 2) ->
 def vision_calibrator_status(root: Path | None = None) -> dict:
     init_db()
     root = root or output_root()
-    embeddings = read_vision_embeddings(root)
+    embeddings_path = root / "_MANIFESTS" / "vision_embeddings.jsonl"
+    embedding_rows = 0
+    if embeddings_path.exists():
+        try:
+            with embeddings_path.open("r", encoding="utf-8", errors="ignore") as handle:
+                embedding_rows = sum(1 for line in handle if line.strip())
+        except OSError:
+            embedding_rows = 0
     with connect() as conn:
         feedback = conn.execute(
             """
@@ -498,7 +513,7 @@ def vision_calibrator_status(root: Path | None = None) -> dict:
             "SELECT tag, category, positive_count, negative_count, updated_at FROM vision_calibrators ORDER BY updated_at DESC"
         ).fetchall()
     return {
-        "embedding_rows": len(embeddings),
+        "embedding_rows": embedding_rows,
         "feedback": [dict(row) for row in feedback],
         "models": [dict(row) for row in models],
     }

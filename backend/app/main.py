@@ -8,8 +8,10 @@ import json
 import math
 import re
 import subprocess
+import sys
 import threading
 import time
+import urllib.parse
 from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
@@ -23,9 +25,70 @@ from pydantic import BaseModel
 
 from .sources import output_root
 from .db import LibraryBusy, library_gate, connect, get_settings, init_db, save_settings
+from .auth import (
+    AuthRequest,
+    PasswordChangeRequest,
+    _login_client_key,
+    _login_rate_limit,
+    _password_hash,
+    _password_hash_valid,
+    _set_auth_cookie,
+    auth_credential,
+    auth_enabled,
+    auth_security_status,
+    auth_session_ttl,
+    auth_session_valid,
+    auth_signing_key,
+    env_bool,
+    issue_auth_token,
+    perform_change_password,
+    perform_login,
+    perform_logout,
+    verify_auth_password,
+)
+from .settings_store import (
+    SettingsRequest,
+    clean_path_value,
+    default_settings,
+    path_in_allowed_roots,
+    persist_settings,
+)
 from .jobs import ALLOWED_COMMANDS, create_job
 from .job_routes import api_jobs as api_jobs, router as job_routes
 from .library_routes import router as library_routes
+from .model_routes import (
+    ModelManifestRequest,
+    ModelSourceRequest,
+    api_delete_model,
+    api_models,
+    api_save_model_manifest_source,
+    api_save_model_source,
+    router as model_routes,
+)
+from .collections_routes import (
+    SavedSearchRequest,
+    actor_counts,
+    actor_has_thumbnail,
+    api_authors,
+    api_delete_saved_search,
+    api_diagnostics,
+    api_diagnostics_bucket,
+    api_save_search,
+    api_saved_searches,
+    api_tag_graph,
+    router as collections_routes,
+    safe_actor_name,
+)
+from .thumbnail_tools import (
+    MEDIA_THUMB_CACHE,
+    THUMB_HEALTH_VERSION,
+    THUMB_SIZE,
+    cached_thumbnail_is_healthy,
+    mark_thumbnail_healthy,
+    remove_thumbnail_health_marker,
+    thumbnail_health_marker,
+    thumbnail_signature,
+)
 from .media_stats import summary
 from .diagnostics import media_index_diagnostics
 from .vision import vision_calibrator_status
@@ -76,13 +139,8 @@ async def app_lifespan(_app: FastAPI):
 app = FastAPI(title="TG Media Manager", lifespan=app_lifespan)
 app.include_router(job_routes)
 app.include_router(library_routes)
-
-
-def env_bool(name: str, default: bool = False) -> bool:
-    value = os.environ.get(name)
-    if value is None:
-        return default
-    return value.strip().lower() in {"1", "true", "yes", "on"}
+app.include_router(model_routes)
+app.include_router(collections_routes)
 
 
 def configured_cors_origins() -> list[str]:
@@ -164,204 +222,6 @@ class ManualAuthorRequest(BaseModel):
     author: str = ""
 
 
-class SavedSearchRequest(BaseModel):
-    name: str
-    filters: dict = {}
-
-
-class SettingsRequest(BaseModel):
-    media_root: str
-    output_root: str = ""
-    source_dirs: str = ""
-    language: str = "zh-CN"
-    compute_device: str = "auto"
-    ffmpeg_hwaccel: str = "auto"
-    openvino_device: str = "GPU"
-    openclip_model: str = "ViT-L-14"
-    openclip_pretrained: str = "laion2b_s32b_b82k"
-    openclip_strong_model: str = "ViT-H-14"
-    openclip_strong_pretrained: str = "laion2b_s32b_b79k"
-    openclip_strong_threshold: float = 0.62
-    openclip_strong_low_conf_only: bool = True
-    face_providers: str = "OpenVINOExecutionProvider,CPUExecutionProvider"
-    whisper_device: str = "cpu"
-    whisper_model: str = "medium"
-    whisper_compute_type: str = "int8"
-    whisper_beam_size: int = 5
-    whisper_language: str = ""
-    whisper_initial_prompt: str = ""
-    asr_engine: str = "auto"
-    transcript_engine: str = "auto"
-    subtitle_max_chars: int = 24
-    subtitle_max_seconds: float = 7.0
-    subtitle_min_seconds: float = 0.8
-    subtitle_max_gap: float = 0.8
-    audio_tag_mode: str = "sensevoice-sample"
-    audio_tag_sample_seconds: int = 30
-    sensevoice_gguf_bin: str = "llama-sensevoice"
-    sensevoice_gguf_model: str = "/models/sensevoice/SenseVoiceSmall.gguf"
-    sensevoice_gguf_command: str = ""
-    frame_workers: int = 1
-    frames_per_video: int = 3
-    frame_checkpoint_every: int = 100
-    transcribe_max_seconds: int = 0
-    monitor_enabled: bool = False
-    monitor_dirs: str = ""
-    monitor_interval_minutes: int = 10
-
-
-class ModelSourceRequest(BaseModel):
-    model_id: str
-    url: str = ""
-    sha256: str = ""
-
-
-class ModelManifestRequest(BaseModel):
-    url: str = ""
-
-
-class AuthRequest(BaseModel):
-    password: str
-
-
-class PasswordChangeRequest(BaseModel):
-    current_password: str
-    new_password: str
-
-
-def _password_hash(password: str, salt: bytes | None = None) -> str:
-    salt = salt or os.urandom(16)
-    iterations = 600_000
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations, dklen=32)
-    return f"pbkdf2_sha256${iterations}${_b64url_encode(salt)}${_b64url_encode(digest)}"
-
-
-def _password_hash_valid(password: str, encoded: str) -> bool:
-    try:
-        algorithm, iterations, salt, expected = encoded.split("$", 3)
-        if algorithm != "pbkdf2_sha256":
-            return False
-        digest = hashlib.pbkdf2_hmac(
-            "sha256", password.encode("utf-8"), _b64url_decode(salt), int(iterations), dklen=32
-        )
-        return hmac.compare_digest(_b64url_encode(digest), expected)
-    except (ValueError, TypeError):
-        return False
-
-
-def auth_credential() -> dict:
-    """Return the persisted credential, bootstrapping once from APP_PASSWORD."""
-    try:
-        with connect() as conn:
-            row = conn.execute("SELECT password_hash, session_version FROM auth_credentials WHERE id=1").fetchone()
-            if row:
-                return {"password_hash": str(row["password_hash"]), "session_version": int(row["session_version"]), "source": "database"}
-            bootstrap = os.environ.get("APP_PASSWORD", "")
-            if not bootstrap:
-                return {"password_hash": "", "session_version": 0, "source": "disabled"}
-            encoded = _password_hash(bootstrap)
-            conn.execute(
-                "INSERT OR IGNORE INTO auth_credentials(id, password_hash, session_version) VALUES (1, ?, 1)",
-                (encoded,),
-            )
-            row = conn.execute("SELECT password_hash, session_version FROM auth_credentials WHERE id=1").fetchone()
-            return {"password_hash": str(row["password_hash"]), "session_version": int(row["session_version"]), "source": "database"}
-    except Exception:
-        bootstrap = os.environ.get("APP_PASSWORD", "")
-        return {"password_hash": _password_hash(bootstrap, b"tgmm-env-fallback") if bootstrap else "", "session_version": 1 if bootstrap else 0, "source": "environment"}
-
-
-def verify_auth_password(password: str) -> bool:
-    credential = auth_credential()
-    return bool(credential["password_hash"]) and _password_hash_valid(password, credential["password_hash"])
-
-
-def auth_enabled() -> bool:
-    return bool(auth_credential()["password_hash"])
-
-
-def auth_session_ttl() -> int:
-    try:
-        return max(300, min(int(os.environ.get("APP_SESSION_TTL_SECONDS", "43200")), 2_592_000))
-    except ValueError:
-        return 43_200
-
-
-def auth_signing_key() -> bytes:
-    secret = os.environ.get("APP_SECRET", "").strip()
-    if secret:
-        return secret.encode("utf-8")
-    # Keep password-only installations compatible while ensuring that a password
-    # change invalidates all existing sessions. APP_SECRET is still recommended.
-    return hashlib.sha256(f"tgmm-session:{auth_credential()['password_hash']}".encode("utf-8")).digest()
-
-
-def _b64url_encode(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
-
-
-def _b64url_decode(value: str) -> bytes:
-    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
-
-
-def issue_auth_token(now: int | None = None) -> str:
-    credential = auth_credential()
-    if not credential["password_hash"]:
-        return ""
-    issued_at = int(time.time() if now is None else now)
-    payload = _b64url_encode(
-        json.dumps(
-            {"v": 1, "sv": credential["session_version"], "iat": issued_at, "exp": issued_at + auth_session_ttl()},
-            separators=(",", ":"),
-            sort_keys=True,
-        ).encode("utf-8")
-    )
-    signature = hmac.new(auth_signing_key(), payload.encode("ascii"), hashlib.sha256).digest()
-    return f"{payload}.{_b64url_encode(signature)}"
-
-
-def auth_session_valid(token: str, now: int | None = None) -> bool:
-    credential = auth_credential()
-    if not credential["password_hash"] or not token or "." not in token:
-        return False
-    try:
-        payload, supplied_signature = token.rsplit(".", 1)
-        expected_signature = _b64url_encode(hmac.new(auth_signing_key(), payload.encode("ascii"), hashlib.sha256).digest())
-        if not hmac.compare_digest(supplied_signature, expected_signature):
-            return False
-        data = json.loads(_b64url_decode(payload))
-        current = int(time.time() if now is None else now)
-        return (
-            data.get("v") == 1
-            and int(data.get("sv", 0)) == credential["session_version"]
-            and int(data["iat"]) <= current <= int(data["exp"])
-        )
-    except (ValueError, TypeError, KeyError, UnicodeError):
-        return False
-
-
-def auth_security_status() -> dict:
-    credential = auth_credential()
-    enabled = bool(credential["password_hash"])
-    local_only = env_bool("APP_LOCAL_ONLY", False)
-    warnings = []
-    if not enabled:
-        warnings.append("Authentication is disabled; anyone who can reach this service has full access.")
-    elif not os.environ.get("APP_SECRET", "").strip():
-        warnings.append("APP_SECRET is not configured; the session key is derived from APP_PASSWORD.")
-    if not local_only and not enabled:
-        warnings.append("The service is not declared local-only and has no password protection.")
-    return {
-        "enabled": enabled,
-        "credential_source": credential["source"],
-        "local_only": local_only,
-        "cookie_secure": env_bool("APP_COOKIE_SECURE", False),
-        "session_ttl_seconds": auth_session_ttl(),
-        "security_warnings": warnings,
-        "exposed_without_auth": not enabled and not local_only,
-    }
-
-
 @app.middleware("http")
 async def serialize_library_changes(request: Request, call_next):
     path = request.url.path
@@ -399,96 +259,23 @@ def api_auth_status(request: Request) -> dict:
     return status
 
 
-def _login_client_key(request: Request) -> str:
-    return str(request.client.host if request.client else "unknown")[:120]
-
-
-def _login_rate_limit(client_key: str, success: bool | None = None) -> int:
-    now = int(time.time())
-    window = 300
-    with connect() as conn:
-        row = conn.execute(
-            "SELECT failures, window_started, locked_until FROM auth_login_attempts WHERE client_key=?", (client_key,)
-        ).fetchone()
-        failures = int(row["failures"]) if row else 0
-        started = int(row["window_started"]) if row else now
-        locked_until = int(row["locked_until"]) if row else 0
-        if success is None:
-            return max(0, locked_until - now)
-        if success:
-            conn.execute("DELETE FROM auth_login_attempts WHERE client_key=?", (client_key,))
-            return 0
-        if now - started > window:
-            failures, started = 0, now
-        failures += 1
-        locked_until = now + min(900, 30 * (2 ** max(0, failures - 5))) if failures >= 5 else 0
-        conn.execute(
-            """
-            INSERT INTO auth_login_attempts(client_key, failures, window_started, locked_until, updated_at)
-            VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
-            ON CONFLICT(client_key) DO UPDATE SET failures=excluded.failures,
-                window_started=excluded.window_started, locked_until=excluded.locked_until, updated_at=CURRENT_TIMESTAMP
-            """,
-            (client_key, failures, started, locked_until),
-        )
-        return max(0, locked_until - now)
-
-
-def _set_auth_cookie(response: Response) -> None:
-    ttl = auth_session_ttl()
-    response.set_cookie(
-        "tgmm_auth", issue_auth_token(), max_age=ttl, expires=ttl, httponly=True,
-        secure=env_bool("APP_COOKIE_SECURE", False), samesite="strict", path="/",
-    )
-
-
 @app.post("/api/auth/login")
 def api_auth_login(req: AuthRequest, request: Request, response: Response) -> dict:
-    if not auth_enabled():
-        return {"ok": True, "enabled": False}
-    client_key = _login_client_key(request)
-    retry_after = _login_rate_limit(client_key)
-    if retry_after:
-        raise HTTPException(status_code=429, detail=f"Too many attempts; retry in {retry_after} seconds")
-    if not verify_auth_password(req.password):
-        _login_rate_limit(client_key, False)
-        raise HTTPException(status_code=401, detail="Invalid password")
-    _login_rate_limit(client_key, True)
-    _set_auth_cookie(response)
-    return {"ok": True, "enabled": True}
+    return perform_login(req, request, response)
 
 
 @app.post("/api/auth/change-password")
-def api_auth_change_password(req: PasswordChangeRequest, response: Response) -> dict:
-    if not verify_auth_password(req.current_password):
-        raise HTTPException(status_code=401, detail="Current password is incorrect")
-    if len(req.new_password) < 10 or len(req.new_password) > 256:
-        raise HTTPException(status_code=400, detail="New password must contain 10 to 256 characters")
-    if hmac.compare_digest(req.current_password, req.new_password):
-        raise HTTPException(status_code=400, detail="New password must be different")
-    encoded = _password_hash(req.new_password)
-    with connect() as conn:
-        conn.execute(
-            "UPDATE auth_credentials SET password_hash=?, session_version=session_version+1, updated_at=CURRENT_TIMESTAMP WHERE id=1",
-            (encoded,),
-        )
-        conn.execute(
-            "INSERT INTO media_operations(operation, detail) VALUES ('auth_password_changed', 'all previous sessions invalidated')"
-        )
-    _set_auth_cookie(response)
-    return {"ok": True, "sessions_invalidated": True}
+def api_auth_change_password(
+    req: PasswordChangeRequest,
+    response: Response,
+    request: Request = None,  # type: ignore[assignment]
+) -> dict:
+    return perform_change_password(req, response, request)
 
 
 @app.post("/api/auth/logout")
 def api_auth_logout(response: Response) -> dict:
-    response.delete_cookie(
-        "tgmm_auth",
-        secure=env_bool("APP_COOKIE_SECURE", False),
-        httponly=True,
-        samesite="strict",
-        path="/",
-    )
-    return {"ok": True}
+    return perform_logout(response)
 
 
 @app.get("/api/health")
@@ -498,7 +285,7 @@ def health() -> dict:
 
 @app.get("/api/version")
 def api_version() -> dict:
-    app_version = os.environ.get("APP_SEMVER", "2.0.0").lstrip("v") or "2.0.0"
+    app_version = os.environ.get("APP_SEMVER", "2.1.0").lstrip("v") or "2.1.0"
     build_commit = os.environ.get("APP_VERSION", "dev")
     build_time = os.environ.get("APP_BUILT_AT", "")
     return {
@@ -532,18 +319,13 @@ def api_system_hardware() -> dict:
         "ffmpeg_hwaccels": run(["ffmpeg", "-hide_banner", "-hwaccels"]),
         "vainfo": run(["sh", "-lc", "vainfo --display drm --device ${FFMPEG_HW_DEVICE:-/dev/dri/renderD128} 2>&1 | head -80 || true"]),
         "clinfo": run(["sh", "-lc", "clinfo 2>&1 | head -120 || true"]),
-        "onnxruntime": run(["python", "-c", "import onnxruntime as ort; print('\\n'.join(ort.get_available_providers()))"]),
+        "onnxruntime": run([sys.executable, "-c", "import onnxruntime as ort; print('\\n'.join(ort.get_available_providers()))"]),
     }
 
 
 @app.get("/api/summary")
 def api_summary() -> dict:
     return summary()
-
-
-@app.get("/api/diagnostics")
-def api_diagnostics() -> dict:
-    return media_index_diagnostics(output_root())
 
 
 def enqueue_job(command: str, options: dict | None = None) -> dict:
@@ -573,56 +355,6 @@ def api_create_job(req: JobRequest) -> dict:
 @app.get("/api/commands")
 def api_commands() -> dict:
     return {"commands": sorted(ALLOWED_COMMANDS)}
-
-
-@app.get("/api/models")
-def api_models() -> dict:
-    return model_catalog()
-
-
-@app.delete("/api/models/{model_id}")
-def api_delete_model(model_id: str) -> dict:
-    try:
-        return delete_model(model_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-
-@app.post("/api/models/source")
-def api_save_model_source(req: ModelSourceRequest) -> dict:
-    spec = MODEL_REGISTRY.get(req.model_id)
-    if not spec:
-        raise HTTPException(status_code=404, detail="Unknown model")
-    if spec.get("kind") not in {"file", "archive"}:
-        raise HTTPException(status_code=400, detail="Only file and archive models can use custom source URLs")
-    url = req.url.strip()
-    sha256 = req.sha256.strip()
-    if sha256 and (len(sha256) != 64 or any(char not in "0123456789abcdefABCDEF" for char in sha256)):
-        raise HTTPException(status_code=400, detail="SHA256 must be a 64-character hex string")
-    if url:
-        try:
-            validate_download_url(url)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if env_bool("MODEL_REQUIRE_SHA256_CUSTOM", True) and not sha256:
-            raise HTTPException(status_code=400, detail="A SHA256 checksum is required for custom model URLs")
-    save_settings({
-        source_setting_key(req.model_id): url,
-        sha256_setting_key(req.model_id): sha256,
-    })
-    return model_catalog()
-
-
-@app.post("/api/models/manifest-source")
-def api_save_model_manifest_source(req: ModelManifestRequest) -> dict:
-    url = req.url.strip()
-    if url:
-        try:
-            validate_download_url(url)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-    save_settings({"model_manifest_url": url})
-    return model_catalog()
 
 
 def read_csv(path: Path) -> list[dict]:
@@ -719,68 +451,23 @@ def ffmpeg_hw_prefix() -> list[str]:
     return []
 
 
-THUMB_SIZE = (900, 900)
-MEDIA_THUMB_CACHE = "media_thumbs_v8"
 THUMB_CACHE_HEADERS = {"Cache-Control": "private, max-age=86400"}
-THUMB_HEALTH_VERSION = "health-v2"
 _FRAME_INDEX_CACHE: dict[str, object] = {"mtime": -1.0, "rows": {}}
 _FRAME_INDEX_LOCK = threading.Lock()
-_TAG_GRAPH_CACHE: dict[str, object] = {"expires": 0.0, "key": None, "data": None}
-_TAG_GRAPH_LOCK = threading.Lock()
-
-
-def thumbnail_health_marker(thumb: Path) -> Path:
-    return thumb.with_name(f"{thumb.name}.ok")
-
-
-def thumbnail_signature(thumb: Path) -> str:
-    stat = thumb.stat()
-    return f"{THUMB_HEALTH_VERSION}:{stat.st_size}:{stat.st_mtime_ns}"
-
-
-def remove_thumbnail_health_marker(thumb: Path) -> None:
-    try:
-        thumbnail_health_marker(thumb).unlink()
-    except OSError:
-        pass
-
-
-def mark_thumbnail_healthy(thumb: Path) -> None:
-    try:
-        marker = thumbnail_health_marker(thumb)
-        marker.write_text(thumbnail_signature(thumb), encoding="utf-8")
-    except OSError:
-        pass
-
-
-def cached_thumbnail_is_healthy(thumb: Path) -> bool:
-    if not thumb.exists():
-        remove_thumbnail_health_marker(thumb)
-        return False
-    marker = thumbnail_health_marker(thumb)
-    try:
-        if marker.exists() and marker.read_text(encoding="utf-8").strip() == thumbnail_signature(thumb):
-            return True
-    except OSError:
-        pass
-    if thumbnail_is_healthy(thumb):
-        mark_thumbnail_healthy(thumb)
-        return True
-    remove_thumbnail_health_marker(thumb)
-    return False
 
 
 def frame_index_rows(root: Path) -> dict[str, dict]:
     path = root / "_MANIFESTS" / "frame_index.csv"
     try:
-        mtime = path.stat().st_mtime
+        stat = path.stat()
+        key = (str(root), stat.st_mtime_ns, stat.st_size)
     except OSError:
         return {}
     with _FRAME_INDEX_LOCK:
-        if _FRAME_INDEX_CACHE.get("mtime") == mtime:
+        if _FRAME_INDEX_CACHE.get("key") == key:
             return dict(_FRAME_INDEX_CACHE.get("rows") or {})
         rows = {row.get("media_path", ""): row for row in read_csv(path) if row.get("media_path")}
-        _FRAME_INDEX_CACHE["mtime"] = mtime
+        _FRAME_INDEX_CACHE["key"] = key
         _FRAME_INDEX_CACHE["rows"] = rows
         return dict(rows)
 
@@ -1075,96 +762,6 @@ def run_ffmpeg_thumbnail(src: Path, dest: Path, width: int = 800, timeout: int =
     return False
 
 
-def default_settings() -> dict:
-    settings = get_settings()
-    media = settings.get("media_root") or os.environ.get("MEDIA_ROOT", "/media")
-    output = settings.get("output_root") or os.environ.get("MEDIA_OUTPUT_ROOT") or media
-    monitor_interval = settings.get("monitor_interval_minutes") or os.environ.get("MONITOR_INTERVAL_MINUTES", "10")
-    try:
-        monitor_interval_value = max(1, min(1440, int(monitor_interval)))
-    except ValueError:
-        monitor_interval_value = 10
-    def setting_int(key: str, env_key: str, default: int, low: int, high: int) -> int:
-        try:
-            value = int(settings.get(key) or os.environ.get(env_key, str(default)))
-        except (TypeError, ValueError):
-            value = default
-        return max(low, min(high, value))
-    def setting_float(key: str, env_key: str, default: float, low: float, high: float) -> float:
-        try:
-            value = float(settings.get(key) or os.environ.get(env_key, str(default)))
-        except (TypeError, ValueError):
-            value = default
-        return max(low, min(high, value))
-    return {
-        "media_root": media,
-        "output_root": output,
-        "source_dirs": settings.get("source_dirs") or os.environ.get("MEDIA_SOURCE_DIRS", ""),
-        "language": settings.get("language") or os.environ.get("APP_LANGUAGE", "zh-CN"),
-        "compute_device": settings.get("compute_device") or os.environ.get("COMPUTE_DEVICE", "auto"),
-        "ffmpeg_hwaccel": settings.get("ffmpeg_hwaccel") or os.environ.get("FFMPEG_HWACCEL", "auto"),
-        "openvino_device": settings.get("openvino_device") or os.environ.get("OPENVINO_DEVICE", "GPU"),
-        "openclip_model": settings.get("openclip_model") or os.environ.get("OPENCLIP_MODEL", "ViT-L-14"),
-        "openclip_pretrained": settings.get("openclip_pretrained") or os.environ.get("OPENCLIP_PRETRAINED", "laion2b_s32b_b82k"),
-        "openclip_strong_model": settings.get("openclip_strong_model") or os.environ.get("OPENCLIP_STRONG_MODEL", "ViT-H-14"),
-        "openclip_strong_pretrained": settings.get("openclip_strong_pretrained") or os.environ.get("OPENCLIP_STRONG_PRETRAINED", "laion2b_s32b_b79k"),
-        "openclip_strong_threshold": setting_int("openclip_strong_threshold_pct", "OPENCLIP_STRONG_THRESHOLD_PCT", 62, 1, 99) / 100,
-        "openclip_strong_low_conf_only": (settings.get("openclip_strong_low_conf_only") or os.environ.get("OPENCLIP_STRONG_LOW_CONF_ONLY", "true")).lower() in {"1", "true", "yes", "on"},
-        "face_providers": settings.get("face_providers") or os.environ.get("FACE_PROVIDERS", "OpenVINOExecutionProvider,CPUExecutionProvider"),
-        "whisper_device": settings.get("whisper_device") or os.environ.get("WHISPER_DEVICE", "cpu"),
-        "whisper_model": settings.get("whisper_model") or os.environ.get("WHISPER_MODEL", "medium"),
-        "whisper_compute_type": settings.get("whisper_compute_type") or os.environ.get("WHISPER_COMPUTE_TYPE", "int8"),
-        "whisper_beam_size": setting_int("whisper_beam_size", "WHISPER_BEAM_SIZE", 5, 1, 10),
-        "whisper_language": settings.get("whisper_language") or os.environ.get("WHISPER_LANGUAGE", ""),
-        "whisper_initial_prompt": settings.get("whisper_initial_prompt") or os.environ.get("WHISPER_INITIAL_PROMPT", ""),
-        "asr_engine": settings.get("asr_engine") or os.environ.get("ASR_ENGINE", "auto"),
-        "transcript_engine": settings.get("transcript_engine") or os.environ.get("TRANSCRIPT_ENGINE", settings.get("asr_engine") or os.environ.get("ASR_ENGINE", "auto")),
-        "subtitle_max_chars": setting_int("subtitle_max_chars", "SUBTITLE_MAX_CHARS", 24, 8, 80),
-        "subtitle_max_seconds": setting_float("subtitle_max_seconds", "SUBTITLE_MAX_SECONDS", 7.0, 1.0, 20.0),
-        "subtitle_min_seconds": setting_float("subtitle_min_seconds", "SUBTITLE_MIN_SECONDS", 0.8, 0.4, 4.0),
-        "subtitle_max_gap": setting_float("subtitle_max_gap", "SUBTITLE_MAX_GAP", 0.8, 0.1, 5.0),
-        "audio_tag_mode": settings.get("audio_tag_mode") or os.environ.get("AUDIO_TAG_MODE", "sensevoice-sample"),
-        "audio_tag_sample_seconds": setting_int("audio_tag_sample_seconds", "AUDIO_TAG_SAMPLE_SECONDS", 30, 0, 3600),
-        "sensevoice_gguf_bin": settings.get("sensevoice_gguf_bin") or os.environ.get("SENSEVOICE_GGUF_BIN", "llama-sensevoice"),
-        "sensevoice_gguf_model": settings.get("sensevoice_gguf_model") or os.environ.get("SENSEVOICE_GGUF_MODEL", "/models/sensevoice/SenseVoiceSmall.gguf"),
-        "sensevoice_gguf_command": settings.get("sensevoice_gguf_command") or os.environ.get("SENSEVOICE_GGUF_COMMAND", ""),
-        "frame_workers": setting_int("frame_workers", "FRAME_WORKERS", 1, 1, 16),
-        "frames_per_video": setting_int("frames_per_video", "FRAMES_PER_VIDEO", 3, 1, 12),
-        "frame_checkpoint_every": setting_int("frame_checkpoint_every", "FRAME_CHECKPOINT_EVERY", 100, 10, 1000),
-        "transcribe_max_seconds": setting_int("transcribe_max_seconds", "TRANSCRIBE_MAX_SECONDS", 0, 0, 86400),
-        "monitor_enabled": (settings.get("monitor_enabled") or os.environ.get("MONITOR_ENABLED", "false")).lower() in {"1", "true", "yes", "on"},
-        "monitor_dirs": settings.get("monitor_dirs") or os.environ.get("MONITOR_DIRS", ""),
-        "monitor_interval_minutes": monitor_interval_value,
-        "monitor_last_signature": settings.get("monitor_last_signature", ""),
-        "monitor_last_job_id": settings.get("monitor_last_job_id", ""),
-        "monitor_last_checked_at": settings.get("monitor_last_checked_at", ""),
-        "browse_roots": [item for item in os.environ.get("BROWSE_ROOTS", "/media,/library,/incoming").split(",") if item],
-    }
-
-
-def clean_path_value(value: str) -> str:
-    value = value.strip()
-    if not value.startswith("/"):
-        raise HTTPException(status_code=400, detail="Path must be an absolute container path")
-    return str(Path(value))
-
-
-def path_in_allowed_roots(path: Path) -> bool:
-    roots = [Path(item) for item in default_settings()["browse_roots"]]
-    try:
-        resolved = path.resolve()
-    except Exception:
-        resolved = path
-    for root in roots:
-        try:
-            root_resolved = root.resolve()
-        except Exception:
-            root_resolved = root
-        if resolved == root_resolved or root_resolved in resolved.parents:
-            return True
-    return False
-
-
 @app.get("/api/settings")
 def api_get_settings() -> dict:
     return default_settings()
@@ -1172,115 +769,7 @@ def api_get_settings() -> dict:
 
 @app.post("/api/settings")
 def api_save_settings(req: SettingsRequest) -> dict:
-    media = clean_path_value(req.media_root)
-    output = clean_path_value(req.output_root or req.media_root)
-    if not path_in_allowed_roots(Path(media)) or not path_in_allowed_roots(Path(output)):
-        raise HTTPException(status_code=400, detail="Path is outside configured browse roots")
-    language = req.language if req.language in {"en", "zh-CN"} else "zh-CN"
-    compute_device = req.compute_device if req.compute_device in {"auto", "gpu", "cpu"} else "auto"
-    ffmpeg_hwaccel = req.ffmpeg_hwaccel if req.ffmpeg_hwaccel in {"auto", "none", "vaapi", "qsv"} else "auto"
-    openvino_device = req.openvino_device if req.openvino_device in {"AUTO", "GPU", "CPU"} else "GPU"
-    openclip_model = (req.openclip_model or "ViT-L-14").strip()
-    openclip_pretrained = (req.openclip_pretrained or "laion2b_s32b_b82k").strip()
-    openclip_strong_model = (req.openclip_strong_model or "ViT-H-14").strip()
-    openclip_strong_pretrained = (req.openclip_strong_pretrained or "laion2b_s32b_b79k").strip()
-    try:
-        openclip_strong_threshold = max(0.01, min(0.99, float(req.openclip_strong_threshold or 0.62)))
-    except (TypeError, ValueError):
-        openclip_strong_threshold = 0.62
-    face_providers = req.face_providers if req.face_providers in {"OpenVINOExecutionProvider,CPUExecutionProvider", "CPUExecutionProvider"} else "OpenVINOExecutionProvider,CPUExecutionProvider"
-    whisper_device = req.whisper_device if req.whisper_device in {"cpu", "cuda"} else "cpu"
-    whisper_model = req.whisper_model if req.whisper_model in {"tiny", "base", "small", "medium", "large-v3", "large-v3-turbo"} else "medium"
-    whisper_compute_type = req.whisper_compute_type if req.whisper_compute_type in {"int8", "int8_float16", "float16", "float32"} else "int8"
-    whisper_beam_size = str(max(1, min(10, int(req.whisper_beam_size or 5))))
-    whisper_language = (req.whisper_language or "").strip().lower()
-    if whisper_language and not re.fullmatch(r"[a-z]{2,3}", whisper_language):
-        raise HTTPException(status_code=400, detail="Whisper language must be an ISO language code or empty")
-    whisper_initial_prompt = (req.whisper_initial_prompt or "").strip()[:500]
-    asr_engine = req.asr_engine if req.asr_engine in {"auto", "sensevoice-gguf", "sensevoice", "faster-whisper", "whisper"} else "auto"
-    if asr_engine == "sensevoice":
-        asr_engine = "sensevoice-gguf"
-    if asr_engine == "whisper":
-        asr_engine = "faster-whisper"
-    transcript_engine = req.transcript_engine if req.transcript_engine in {"auto", "funasr-nano-onnx", "funasr-nano", "sensevoice-gguf", "sensevoice", "faster-whisper", "stable-faster-whisper", "stable-whisper", "stable-ts", "whisper"} else asr_engine
-    if transcript_engine == "sensevoice":
-        transcript_engine = "sensevoice-gguf"
-    if transcript_engine == "whisper":
-        transcript_engine = "faster-whisper"
-    if transcript_engine in {"stable-whisper", "stable-ts"}:
-        transcript_engine = "stable-faster-whisper"
-    if transcript_engine == "funasr-nano":
-        transcript_engine = "funasr-nano-onnx"
-    audio_tag_mode = req.audio_tag_mode if req.audio_tag_mode in {"off", "sensevoice-sample", "sensevoice-full"} else "sensevoice-sample"
-    sensevoice_gguf_bin = (req.sensevoice_gguf_bin or "llama-sensevoice").strip()
-    sensevoice_gguf_model = (req.sensevoice_gguf_model or "/models/sensevoice/SenseVoiceSmall.gguf").strip()
-    if sensevoice_gguf_model and not sensevoice_gguf_model.startswith("/"):
-        raise HTTPException(status_code=400, detail="SenseVoice model path must be an absolute container path")
-    sensevoice_gguf_command = (req.sensevoice_gguf_command or "").strip()
-    def clamp_int(value, default: int, low: int, high: int) -> str:
-        try:
-            parsed = int(value or default)
-        except (TypeError, ValueError):
-            parsed = default
-        return str(max(low, min(high, parsed)))
-    frame_workers = clamp_int(req.frame_workers, 1, 1, 16)
-    frames_per_video = clamp_int(req.frames_per_video, 3, 1, 12)
-    frame_checkpoint_every = clamp_int(req.frame_checkpoint_every, 100, 10, 1000)
-    transcribe_max_seconds = clamp_int(req.transcribe_max_seconds, 0, 0, 86400)
-    audio_tag_sample_seconds = clamp_int(req.audio_tag_sample_seconds, 30, 0, 3600)
-    subtitle_max_chars = clamp_int(req.subtitle_max_chars, 24, 8, 80)
-    subtitle_max_seconds = f"{max(1.0, min(20.0, float(req.subtitle_max_seconds or 7.0))):.2f}"
-    subtitle_min_seconds = f"{max(0.4, min(4.0, float(req.subtitle_min_seconds or 0.8))):.2f}"
-    subtitle_max_gap = f"{max(0.1, min(5.0, float(req.subtitle_max_gap or 0.8))):.2f}"
-    source_dirs = ",".join(part.strip().strip("/") for part in req.source_dirs.split(",") if part.strip())
-    monitor_dirs = ",".join(part.strip().strip("/") for part in req.monitor_dirs.split(",") if part.strip())
-    try:
-        interval_value = int(req.monitor_interval_minutes or 10)
-    except (TypeError, ValueError):
-        interval_value = 10
-    interval = str(max(1, min(1440, interval_value)))
-    save_settings({
-        "media_root": media,
-        "output_root": output,
-        "source_dirs": source_dirs,
-        "language": language,
-        "compute_device": compute_device,
-        "ffmpeg_hwaccel": ffmpeg_hwaccel,
-        "openvino_device": openvino_device,
-        "openclip_model": openclip_model,
-        "openclip_pretrained": openclip_pretrained,
-        "openclip_strong_model": openclip_strong_model,
-        "openclip_strong_pretrained": openclip_strong_pretrained,
-        "openclip_strong_threshold": f"{openclip_strong_threshold:.2f}",
-        "openclip_strong_threshold_pct": str(int(round(openclip_strong_threshold * 100))),
-        "openclip_strong_low_conf_only": "true" if req.openclip_strong_low_conf_only else "false",
-        "face_providers": face_providers,
-        "whisper_device": whisper_device,
-        "whisper_model": whisper_model,
-        "whisper_compute_type": whisper_compute_type,
-        "whisper_beam_size": whisper_beam_size,
-        "whisper_language": whisper_language,
-        "whisper_initial_prompt": whisper_initial_prompt,
-        "asr_engine": asr_engine,
-        "transcript_engine": transcript_engine,
-        "subtitle_max_chars": subtitle_max_chars,
-        "subtitle_max_seconds": subtitle_max_seconds,
-        "subtitle_min_seconds": subtitle_min_seconds,
-        "subtitle_max_gap": subtitle_max_gap,
-        "audio_tag_mode": audio_tag_mode,
-        "audio_tag_sample_seconds": audio_tag_sample_seconds,
-        "sensevoice_gguf_bin": sensevoice_gguf_bin,
-        "sensevoice_gguf_model": sensevoice_gguf_model,
-        "sensevoice_gguf_command": sensevoice_gguf_command,
-        "frame_workers": frame_workers,
-        "frames_per_video": frames_per_video,
-        "frame_checkpoint_every": frame_checkpoint_every,
-        "transcribe_max_seconds": transcribe_max_seconds,
-        "monitor_enabled": "true" if req.monitor_enabled else "false",
-        "monitor_dirs": monitor_dirs,
-        "monitor_interval_minutes": interval,
-    })
-    return default_settings()
+    return persist_settings(req)
 
 
 def monitor_target_dirs(settings: dict) -> list[Path]:
@@ -1308,7 +797,7 @@ def monitor_signature(settings: dict) -> str:
     for target in monitor_target_dirs(settings):
         if not target.exists():
             continue
-        for path in target.rglob("*"):
+        for path in sorted(target.rglob("*")):
             if not path.is_file() or path.suffix.lower() not in media_exts:
                 continue
             try:
@@ -1500,7 +989,9 @@ def api_media(
             max_duration=semantic_max_duration,
             resolution=semantic_resolution,
             limit=limit,
+            offset=offset,
             intent=(understanding.get("intent") or {}),
+            fallback_q=q.strip(),
         )
     return media_query(
         q=q.strip(),
@@ -1520,75 +1011,6 @@ def api_media(
         random_seed=seed,
         after_id=after_id if isinstance(after_id, int) else 0,
     )
-
-
-@app.get("/api/saved-searches")
-def api_saved_searches() -> list[dict]:
-    with connect() as conn:
-        rows = conn.execute(
-            """
-            SELECT id, name, filters_json, created_at, updated_at
-            FROM saved_searches
-            ORDER BY updated_at DESC, id DESC
-            LIMIT 100
-            """
-        ).fetchall()
-    searches = []
-    for row in rows:
-        item = dict(row)
-        try:
-            item["filters"] = json.loads(item.pop("filters_json") or "{}")
-        except json.JSONDecodeError:
-            item["filters"] = {}
-        searches.append(item)
-    return searches
-
-
-@app.post("/api/saved-searches")
-def api_save_search(req: SavedSearchRequest) -> dict:
-    name = req.name.strip()[:80]
-    if not name:
-        raise HTTPException(status_code=400, detail="Saved search needs a name")
-    allowed = {"q", "media_type", "tag", "author", "face_group", "favorite", "has_subtitles", "min_duration", "max_duration", "resolution", "semantic"}
-    filters = {key: value for key, value in (req.filters or {}).items() if key in allowed and value not in (None, "")}
-    with connect() as conn:
-        cursor = conn.execute(
-            """
-            INSERT INTO saved_searches (name, filters_json, updated_at)
-            VALUES (?, ?, CURRENT_TIMESTAMP)
-            """,
-            (name, json.dumps(filters, ensure_ascii=False, sort_keys=True)),
-        )
-        row = conn.execute("SELECT id, name, filters_json, created_at, updated_at FROM saved_searches WHERE id=?", (cursor.lastrowid,)).fetchone()
-    item = dict(row)
-    item["filters"] = json.loads(item.pop("filters_json") or "{}")
-    return item
-
-
-@app.delete("/api/saved-searches/{search_id}")
-def api_delete_saved_search(search_id: int) -> dict:
-    with connect() as conn:
-        conn.execute("DELETE FROM saved_searches WHERE id=?", (search_id,))
-    return {"ok": True, "id": search_id}
-
-
-@app.get("/api/tags/graph")
-def api_tag_graph(
-    limit_nodes: int = Query(80, ge=5, le=180),
-    limit_edges: int = Query(180, ge=0, le=500),
-    min_edge: int = Query(2, ge=1, le=50),
-) -> dict:
-    key = (limit_nodes, limit_edges, min_edge)
-    now = time.time()
-    with _TAG_GRAPH_LOCK:
-        if _TAG_GRAPH_CACHE.get("key") == key and float(_TAG_GRAPH_CACHE.get("expires") or 0) > now:
-            return dict(_TAG_GRAPH_CACHE.get("data") or {})
-    data = tag_graph(limit_nodes=limit_nodes, limit_edges=limit_edges, min_edge=min_edge)
-    with _TAG_GRAPH_LOCK:
-        _TAG_GRAPH_CACHE["key"] = key
-        _TAG_GRAPH_CACHE["data"] = data
-        _TAG_GRAPH_CACHE["expires"] = time.time() + 120
-    return data
 
 
 @app.get("/api/vision/calibrator/status")
@@ -1832,13 +1254,34 @@ def api_media_contact_sheet_rebuild(media_id: int) -> dict:
     frame_index.parent.mkdir(parents=True, exist_ok=True)
     rows = [item for item in read_csv(frame_index) if item.get("media_path") != row.get("media_path")]
     rows.append(row)
+    import tempfile
+
     fieldnames = ["media_path", "cache_key", "kind", "frames", "frame_times", "contact_sheet", "error"]
-    with frame_index.open("w", newline="", encoding="utf-8-sig") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
-    _FRAME_INDEX_CACHE["mtime"] = 0.0
-    _FRAME_INDEX_CACHE["rows"] = {}
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            newline="",
+            encoding="utf-8-sig",
+            dir=frame_index.parent,
+            prefix=".frame_index.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temp_path = Path(handle.name)
+            writer = csv.DictWriter(handle, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(rows)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, frame_index)
+        temp_path = None
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+    with _FRAME_INDEX_LOCK:
+        _FRAME_INDEX_CACHE["key"] = None
+        _FRAME_INDEX_CACHE["rows"] = {}
     return {
         "ok": True,
         "id": media_id,
@@ -1859,61 +1302,32 @@ def record_manual_job(command: str, stdout: str, stderr: str = "", status: str =
         return int(cur.lastrowid)
 
 
-def safe_actor_name(name: str) -> str:
-    cleaned = name.replace("/", "_").replace("\\", "_").replace(":", "_").strip(" ._-")
-    if not cleaned or cleaned in {".", ".."}:
-        raise HTTPException(status_code=400, detail="Invalid actor name")
-    return cleaned[:80]
-
-
-def actor_counts(actor_dir: Path) -> tuple[int, int]:
-    photos = sum(1 for path in (actor_dir / "Photos").rglob("*") if path.is_file()) if (actor_dir / "Photos").exists() else 0
-    videos = sum(1 for path in (actor_dir / "Videos").rglob("*") if path.is_file()) if (actor_dir / "Videos").exists() else 0
-    return photos, videos
-
-
-def actor_has_thumbnail(root: Path, actor: str) -> bool:
-    actor_dir = root / "Actors" / actor
-    photo_exts = {".jpg", ".jpeg", ".png", ".webp"}
-    if (actor_dir / "Photos").exists() and any(path.is_file() and path.suffix.lower() in photo_exts for path in (actor_dir / "Photos").rglob("*")):
-        return True
-    cache = root / "_MANIFESTS" / "author_thumbs" / f"{actor}.jpg"
-    return cache.exists()
-
-
-@app.get("/api/authors")
-def api_authors() -> list[dict]:
-    root = output_root()
-    actors_root = root / "Actors"
-    aliases = read_csv(root / "_MANIFESTS" / "face_aliases.csv")
-    face_counts: dict[str, int] = {}
-    for row in aliases:
-        actor = row.get("actor_name", "")
-        if actor:
-            face_counts[actor] = face_counts.get(actor, 0) + 1
-    rows = []
-    if actors_root.exists():
-        for actor_dir in sorted([path for path in actors_root.iterdir() if path.is_dir()], key=lambda path: path.name.lower()):
-            photos, videos = actor_counts(actor_dir)
-            total = photos + videos
-            if total == 0:
-                continue
-            rows.append({
-                "name": actor_dir.name,
-                "photos": photos,
-                "videos": videos,
-                "files": total,
-                "face_groups": face_counts.get(actor_dir.name, 0),
-                "has_thumbnail": actor_has_thumbnail(root, actor_dir.name),
-                "thumbnail_url": f"/api/authors/{actor_dir.name}/thumbnail",
-            })
-    rows.sort(key=lambda row: (-int(row["files"]), row["name"]))
-    return rows[:1000]
-
-
 @app.get("/api/authors/{actor_name}/thumbnail")
 def api_author_thumbnail(actor_name: str):
     root = output_root()
+    # Indexed authors include manual assignments outside the Actors directory.
+    with connect() as conn:
+        indexed = conn.execute("SELECT 1 FROM media_items WHERE root=? LIMIT 1", (str(root),)).fetchone()
+        candidates = conn.execute(
+            """SELECT id,media_type FROM media_items
+               WHERE root=? AND author=? AND risk_state='normal' AND missing_since IS NULL
+               ORDER BY media_type='photo' DESC, mtime DESC, id DESC LIMIT 6""",
+            (str(root), actor_name),
+        ).fetchall()
+    if indexed:
+        for mid, kind in candidates:
+            try:
+                return api_media_thumbnail(mid)
+            except HTTPException as exc:
+                if exc.status_code != 404:
+                    raise
+                if kind == "photo":
+                    try:
+                        return api_media_file(mid)
+                    except HTTPException as missing:
+                        if missing.status_code != 404:
+                            raise
+        raise HTTPException(status_code=404, detail="Thumbnail not found")
     actor = safe_actor_name(actor_name)
     actor_dir = (root / "Actors" / actor).resolve()
     try:
@@ -1926,8 +1340,7 @@ def api_author_thumbnail(actor_name: str):
             continue
         for path in sorted(base.rglob("*")):
             if path.is_file() and path.suffix.lower() in photo_exts:
-                media_type = "image/png" if path.suffix.lower() == ".png" else "image/jpeg"
-                return FileResponse(path, media_type=media_type)
+                return FileResponse(path, media_type=mime_for(path, "photo"))
 
     thumb_dir = root / "_MANIFESTS" / "author_thumbs"
     thumb = thumb_dir / f"{actor}.jpg"
@@ -1967,8 +1380,7 @@ def api_author_media(
     limit: int = Query(80, ge=1, le=200),
     offset: int = Query(0, ge=0),
 ) -> dict:
-    actor = safe_actor_name(actor_name)
-    return media_for_author(actor, media_type=media_type, limit=limit, offset=offset)
+    return media_for_author(actor_name, media_type=media_type, limit=limit, offset=offset)
 
 
 @app.post("/api/authors/rename")
@@ -2082,20 +1494,7 @@ def api_face_group_media(face_group: str, limit: int = Query(120, ge=1, le=300))
 def api_name_face_group(req: FaceNameRequest) -> dict:
     if not req.face_group.startswith("FaceGroup_"):
         raise HTTPException(status_code=400, detail="Invalid face group")
-    settings = default_settings()
-    root = settings["media_root"]
-    output = settings["output_root"]
-    script = os.environ.get("CORE_SCRIPT", "/app/backend/core/tg_media_library.py")
-    local_script = Path(__file__).resolve().parents[1] / "core" / "tg_media_library.py"
-    if not Path(script).exists() and local_script.exists():
-        script = str(local_script)
-    proc = subprocess.run(
-        ["python", script, "--root", root, "--output-root", output, "name-face-group", req.face_group, req.actor_name],
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=60,
-    )
+    proc = run_core_command(["name-face-group", req.face_group, req.actor_name], timeout=60)
     if proc.returncode != 0:
         raise HTTPException(status_code=500, detail=proc.stderr or proc.stdout)
     job_id = record_manual_job(
@@ -2112,18 +1511,7 @@ def api_merge_face_group(req: FaceMergeRequest) -> dict:
         raise HTTPException(status_code=400, detail="Invalid face group")
     if req.source_group == req.target_group:
         raise HTTPException(status_code=400, detail="Source and target are the same")
-    settings = default_settings()
-    script = os.environ.get("CORE_SCRIPT", "/app/backend/core/tg_media_library.py")
-    local_script = Path(__file__).resolve().parents[1] / "core" / "tg_media_library.py"
-    if not Path(script).exists() and local_script.exists():
-        script = str(local_script)
-    proc = subprocess.run(
-        ["python", script, "--root", settings["media_root"], "--output-root", settings["output_root"], "merge-face-groups", req.source_group, req.target_group],
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=60,
-    )
+    proc = run_core_command(["merge-face-groups", req.source_group, req.target_group], timeout=60)
     if proc.returncode != 0:
         raise HTTPException(status_code=500, detail=proc.stderr or proc.stdout)
     job_id = record_manual_job(
@@ -2136,15 +1524,10 @@ def api_merge_face_group(req: FaceMergeRequest) -> dict:
 
 @app.post("/api/face-groups/merge-named")
 def api_merge_named_face_groups(req: FaceMergeNamedRequest) -> dict:
-    settings = default_settings()
-    script = os.environ.get("CORE_SCRIPT", "/app/backend/core/tg_media_library.py")
-    local_script = Path(__file__).resolve().parents[1] / "core" / "tg_media_library.py"
-    if not Path(script).exists() and local_script.exists():
-        script = str(local_script)
-    args = ["python", script, "--root", settings["media_root"], "--output-root", settings["output_root"], "merge-named-face-groups"]
+    args = ["merge-named-face-groups"]
     if req.actor_name.strip():
         args.append(req.actor_name.strip())
-    proc = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    proc = run_core_command(args, timeout=60)
     if proc.returncode != 0:
         raise HTTPException(status_code=500, detail=proc.stderr or proc.stdout)
     job_id = record_manual_job(

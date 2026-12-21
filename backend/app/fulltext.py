@@ -11,8 +11,16 @@ def install(conn):
             return
         raise
     conn.execute("CREATE TABLE IF NOT EXISTS search_dirty (id INTEGER PRIMARY KEY)")
+    conn.execute("DROP TRIGGER IF EXISTS dirty_media_items_UPDATE")
     for table, column in (("media_items", "id"), ("media_tags", "media_id"), ("media_transcripts", "media_id")):
         for action, alias in (("INSERT", "NEW"), ("DELETE", "OLD"), ("UPDATE", "NEW")):
+            if table == "media_items" and action == "UPDATE":
+                conn.execute(
+                    """CREATE TRIGGER IF NOT EXISTS dirty_media_items_UPDATE
+                    AFTER UPDATE OF filename, original_name, author, person, scene, platform, quality ON media_items
+                    BEGIN INSERT INTO search_dirty(id) VALUES (NEW.id) ON CONFLICT DO NOTHING; END"""
+                )
+                continue
             conn.execute(f"""CREATE TRIGGER IF NOT EXISTS dirty_{table}_{action} AFTER {action} ON {table}
                 BEGIN INSERT INTO search_dirty(id) VALUES ({alias}.{column}) ON CONFLICT DO NOTHING; END""")
     conn.execute("INSERT OR IGNORE INTO search_dirty SELECT id FROM media_items")

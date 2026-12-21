@@ -13,7 +13,9 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from .db import connect
+from .model_manager import funasr_model_ready, model_root, resolve_whisper_model_root
 from .sources import output_root
+from .subtitle_index import replace_chunks, timed_transcript_segments
 from .subtitles import (
     contains_translation,
     normalize_language_code,
@@ -220,7 +222,10 @@ def sensevoice_command(wav: Path) -> list[str] | None:
     binary = os.environ.get("SENSEVOICE_GGUF_BIN", "llama-sensevoice")
     template = os.environ.get("SENSEVOICE_GGUF_COMMAND", "")
     if template:
-        return [part.format(audio=str(wav), model=model, bin=binary) for part in shlex.split(template)]
+        from .settings_store import custom_asr_command_allowed
+
+        if custom_asr_command_allowed():
+            return [part.format(audio=str(wav), model=model, bin=binary) for part in shlex.split(template)]
     model_root = Path(os.environ.get("MODEL_ROOT", "/models"))
     runtime = model_root / "sensevoice" / "bin" / "llama-funasr-sensevoice"
     vad = model_root / "sensevoice" / "fsmn-vad.gguf"
@@ -311,20 +316,24 @@ def transcribe_with_sensevoice_gguf(wav: Path) -> dict | None:
     }
 
 
+def funasr_model_dir() -> Path:
+    return Path(os.environ.get("FUNASR_NANO_MODEL_DIR") or model_root() / "funasr-nano")
+
+
 def funasr_nano_command(wav: Path) -> list[str] | None:
+    model_dir = funasr_model_dir()
     template = os.environ.get("FUNASR_NANO_COMMAND", "").strip()
     if template:
         return [
             part.format(
                 audio=str(wav),
                 model=os.environ.get("FUNASR_NANO_MODEL", ""),
-                model_dir=os.environ.get("FUNASR_NANO_MODEL_DIR", "/models/funasr-nano"),
+                model_dir=str(model_dir),
             )
             for part in shlex.split(template)
         ]
     found = shutil.which("sherpa-onnx-offline") or shutil.which("funasr-nano") or shutil.which("funasr-onnx")
-    model_dir = Path(os.environ.get("FUNASR_NANO_MODEL_DIR", "/models/funasr-nano"))
-    if found and model_dir.exists():
+    if found and funasr_model_ready(model_dir):
         return [found, "--model-dir", str(model_dir), "--tokens", str(model_dir / "tokens.txt"), str(wav)]
     return None
 
@@ -391,7 +400,7 @@ def transcribe_with_funasr_nano_onnx(wav: Path) -> dict | None:
         "language": language,
         "segments": segments,
         "engine": "funasr-nano-onnx",
-        "model": os.environ.get("FUNASR_NANO_MODEL_DIR", "/models/funasr-nano"),
+        "model": str(funasr_model_dir()),
         "raw": stdout[-2000:],
     }
 
@@ -399,10 +408,7 @@ def transcribe_with_funasr_nano_onnx(wav: Path) -> dict | None:
 def load_faster_whisper_model(model_name: str, stable_timestamps: bool = False):
     device = os.environ.get("WHISPER_DEVICE", "cpu")
     compute_type = os.environ.get("WHISPER_COMPUTE_TYPE", "int8")
-    model_root = os.environ.get(
-        "WHISPER_MODEL_ROOT",
-        str(Path(os.environ.get("MODEL_ROOT", "/models")) / "whisper"),
-    )
+    model_root = resolve_whisper_model_root(model_name)
     options = {
         "device": device,
         "compute_type": compute_type,
@@ -547,22 +553,6 @@ def transcript_to_vtt(segments: list[dict], text: str = "", mode: str = "origina
     return "\n".join(rows)
 
 
-def timed_transcript_segments(segments: list[dict]) -> list[dict]:
-    out: list[dict] = []
-    for item in segments:
-        if not isinstance(item, dict) or not str(item.get("text") or "").strip():
-            continue
-        try:
-            start = float(item.get("start", item.get("start_seconds", 0)) or 0)
-            end = float(item.get("end", item.get("end_seconds", 0)) or 0)
-        except (TypeError, ValueError):
-            continue
-        if end <= start or (start == 0 and end <= 4 and len(str(item.get("text") or "")) > 240):
-            continue
-        out.append(item)
-    return out
-
-
 def atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary: Path | None = None
@@ -700,6 +690,7 @@ def save_transcript(conn, media_id: int, result: dict, model_name: str, include_
                 f"parameters={json.dumps(result.get('parameters') or {}, ensure_ascii=False, separators=(',', ':'))}",
             ),
         )
+        replace_chunks(conn, media_id, segments)
         if not write_subtitle_files(conn, media_id, segments, text):
             remove_subtitle_files(conn, media_id)
     except Exception:
@@ -1027,217 +1018,263 @@ def transcribe_videos(root: Path, limit: int | None = 12, model_size: str = "med
                     fail_row(row, "media file missing", permanent=True)
                     continue
                 wav = tmp_root / f"{row['id']}.wav"
+                tag_wav: Path | None = None
                 try:
-                    ok, audio_error = extract_audio_wav(path, wav)
-                except Exception as exc:
-                    fail_row(row, repr(exc))
-                    continue
-                if not ok:
-                    normalized_audio_error = str(audio_error or "").lower()
-                    permanent_audio_error = any(
-                        marker in normalized_audio_error
-                        for marker in (
-                            "does not contain any stream",
-                            "stream map",
-                            "invalid data found",
-                            "no audio",
+                    try:
+                        ok, audio_error = extract_audio_wav(path, wav)
+                    except Exception as exc:
+                        fail_row(row, repr(exc))
+                        continue
+                    if not ok:
+                        if cancel_requested() or "cancelled" in str(audio_error or "").lower():
+                            return {
+                                "ok": False,
+                                "processed": processed,
+                                "segments": segment_count,
+                                "cancelled": True,
+                                "errors": errors[:20],
+                            }
+                        normalized_audio_error = str(audio_error or "").lower()
+                        permanent_audio_error = any(
+                            marker in normalized_audio_error
+                            for marker in (
+                                "does not contain any stream",
+                                "stream map",
+                                "invalid data found",
+                                "no audio",
+                            )
                         )
-                    )
-                    fail_row(row, audio_error, permanent=permanent_audio_error)
-                    continue
-                audio_offset = audio_stream_start_offset(path)
-                try:
-                    result = None
-                    if transcript_engine in {"auto", "funasr-nano-onnx", "funasr-nano"} and funasr_available:
-                        result = transcribe_with_funasr_nano_onnx(wav)
-                        if result and not result.get("ok"):
-                            if transcript_engine != "auto":
-                                fail_row(row, result.get("error", "funasr-nano failed"))
-                                continue
-                            warnings.append(
-                                {
-                                    "id": row["id"],
-                                    "warning": "funasr-nano fallback",
-                                    "detail": result.get("error", "funasr-nano failed"),
+                        fail_row(row, audio_error, permanent=permanent_audio_error)
+                        continue
+                    audio_offset = audio_stream_start_offset(path)
+                    try:
+                        result = None
+                        if transcript_engine in {"auto", "funasr-nano-onnx", "funasr-nano"} and funasr_available:
+                            result = transcribe_with_funasr_nano_onnx(wav)
+                            if result and (result.get("cancelled") or cancel_requested()):
+                                return {
+                                    "ok": False,
+                                    "processed": processed,
+                                    "segments": segment_count,
+                                    "cancelled": True,
+                                    "errors": errors[:20],
                                 }
-                            )
-                            result = None
-                    if (
-                        result is None
-                        and transcript_engine in {"auto", "sensevoice", "sensevoice-gguf"}
-                        and sensevoice_available
-                    ):
-                        result = transcribe_with_sensevoice_gguf(wav)
-                        if result and not result.get("ok"):
-                            if transcript_engine != "auto":
-                                fail_row(row, result.get("error", "sensevoice failed"))
-                                continue
-                            warnings.append(
-                                {
-                                    "id": row["id"],
-                                    "warning": "sensevoice fallback",
-                                    "detail": result.get("error", "sensevoice failed"),
-                                }
-                            )
-                            result = None
-                    if result is None:
-                        if transcript_engine == "auto" and model is None:
-                            load_error = ensure_whisper_model(configured_bool("WHISPER_STABLE_TIMESTAMPS", True))
-                            if load_error is not None:
+                            if result and not result.get("ok"):
+                                if transcript_engine != "auto":
+                                    fail_row(row, result.get("error", "funasr-nano failed"))
+                                    continue
                                 warnings.append(
                                     {
                                         "id": row["id"],
-                                        "warning": "fallback faster-whisper unavailable",
-                                        "detail": repr(load_error),
+                                        "warning": "funasr-nano fallback",
+                                        "detail": result.get("error", "funasr-nano failed"),
                                     }
                                 )
-                        if model is None:
-                            fail_row(row, "no ASR engine available")
-                            continue
-                        result = transcribe_with_faster_whisper(
-                            wav,
-                            model,
-                            model_name,
-                            stable_timestamps=model_is_stable,
-                            offset_seconds=audio_offset,
-                        )
-                    if (
-                        result
-                        and not timed_transcript_segments(result.get("segments") or [])
-                        and generate_timed_subtitles
-                    ):
-                        if model is None:
-                            load_error = ensure_whisper_model(configured_bool("WHISPER_STABLE_TIMESTAMPS", True))
-                            if load_error is not None:
+                                result = None
+                        if (
+                            result is None
+                            and transcript_engine in {"auto", "sensevoice", "sensevoice-gguf"}
+                            and sensevoice_available
+                        ):
+                            result = transcribe_with_sensevoice_gguf(wav)
+                            if result and (result.get("cancelled") or cancel_requested()):
+                                return {
+                                    "ok": False,
+                                    "processed": processed,
+                                    "segments": segment_count,
+                                    "cancelled": True,
+                                    "errors": errors[:20],
+                                }
+                            if result and not result.get("ok"):
+                                if transcript_engine != "auto":
+                                    fail_row(row, result.get("error", "sensevoice failed"))
+                                    continue
                                 warnings.append(
                                     {
                                         "id": row["id"],
-                                        "warning": "timed subtitle fallback unavailable",
-                                        "detail": repr(load_error),
+                                        "warning": "sensevoice fallback",
+                                        "detail": result.get("error", "sensevoice failed"),
                                     }
                                 )
-                        if model is not None:
-                            timed_result = transcribe_with_faster_whisper(
+                                result = None
+                        if result is None:
+                            if transcript_engine == "auto" and model is None:
+                                load_error = ensure_whisper_model(configured_bool("WHISPER_STABLE_TIMESTAMPS", True))
+                                if load_error is not None:
+                                    warnings.append(
+                                        {
+                                            "id": row["id"],
+                                            "warning": "fallback faster-whisper unavailable",
+                                            "detail": repr(load_error),
+                                        }
+                                    )
+                            if model is None:
+                                fail_row(row, "no ASR engine available")
+                                continue
+                            result = transcribe_with_faster_whisper(
                                 wav,
                                 model,
                                 model_name,
                                 stable_timestamps=model_is_stable,
                                 offset_seconds=audio_offset,
                             )
-                            if timed_transcript_segments(timed_result.get("segments") or []):
-                                result = timed_result
-                            else:
+                        if (
+                            result
+                            and not timed_transcript_segments(result.get("segments") or [])
+                            and generate_timed_subtitles
+                        ):
+                            if model is None:
+                                load_error = ensure_whisper_model(configured_bool("WHISPER_STABLE_TIMESTAMPS", True))
+                                if load_error is not None:
+                                    warnings.append(
+                                        {
+                                            "id": row["id"],
+                                            "warning": "timed subtitle fallback unavailable",
+                                            "detail": repr(load_error),
+                                        }
+                                    )
+                            if model is not None:
+                                timed_result = transcribe_with_faster_whisper(
+                                    wav,
+                                    model,
+                                    model_name,
+                                    stable_timestamps=model_is_stable,
+                                    offset_seconds=audio_offset,
+                                )
+                                if timed_transcript_segments(timed_result.get("segments") or []):
+                                    result = timed_result
+                                else:
+                                    warnings.append(
+                                        {
+                                            "id": row["id"],
+                                            "warning": "ASR returned transcript without usable timestamps",
+                                        }
+                                    )
+                        actual_engine = str(result.get("engine") or transcript_engine)
+                        actual_model = str(
+                            result.get("model") or os.environ.get("SENSEVOICE_GGUF_MODEL", "SenseVoiceSmall.gguf")
+                        )
+                        save_transcript(
+                            conn,
+                            int(row["id"]),
+                            result,
+                            actual_model,
+                            include_text_tags=audio_tag_mode != "off",
+                        )
+                        has_text_without_timing = bool(
+                            str(result.get("text") or "").strip()
+                            and not timed_transcript_segments(result.get("segments") or [])
+                            and generate_timed_subtitles
+                        )
+                        if has_text_without_timing:
+                            timing_error = "transcript has text but no usable timestamps"
+                            conn.execute(
+                                """
+                                UPDATE media_transcription_state
+                                SET engine=?, model=?
+                                WHERE media_id=? AND fingerprint=?
+                                """,
+                                (actual_engine, actual_model, media_id, fingerprint),
+                            )
+                            record_transcription_failure(
+                                conn,
+                                media_id,
+                                fingerprint,
+                                timing_error,
+                            )
+                            errors.append({"id": media_id, "error": timing_error})
+                        else:
+                            record_transcription_succeeded(
+                                conn,
+                                media_id,
+                                fingerprint,
+                                engine=actual_engine,
+                                model=actual_model,
+                            )
+                        conn.commit()
+                        if (
+                            result.get("engine") != "sensevoice-gguf"
+                            and audio_tag_mode in {"sensevoice-sample", "sensevoice-full"}
+                            and sensevoice_available
+                        ):
+                            try:
+                                tag_wav = wav
+                                if audio_tag_mode == "sensevoice-sample" and audio_tag_sample_seconds > 0:
+                                    tag_wav = tmp_root / f"{row['id']}.tags.wav"
+                                    tag_ok, tag_audio_error = extract_audio_wav(
+                                        path, tag_wav, audio_tag_sample_seconds
+                                    )
+                                    if not tag_ok:
+                                        if cancel_requested() or "cancelled" in str(tag_audio_error or "").lower():
+                                            return {
+                                                "ok": False,
+                                                "processed": processed,
+                                                "segments": segment_count,
+                                                "cancelled": True,
+                                                "errors": errors[:20],
+                                            }
+                                        warnings.append(
+                                            {
+                                                "id": row["id"],
+                                                "warning": "audio tag sample failed",
+                                                "detail": tag_audio_error,
+                                            }
+                                        )
+                                        tag_wav = None
+                                if tag_wav is not None:
+                                    tag_result = transcribe_with_sensevoice_gguf(tag_wav)
+                                    if tag_result and (tag_result.get("cancelled") or cancel_requested()):
+                                        return {
+                                            "ok": False,
+                                            "processed": processed,
+                                            "segments": segment_count,
+                                            "cancelled": True,
+                                            "errors": errors[:20],
+                                        }
+                                    if tag_result and tag_result.get("ok"):
+                                        tags_inserted = save_audio_tags(
+                                            conn,
+                                            int(row["id"]),
+                                            str(tag_result.get("tag_text") or tag_result.get("text") or ""),
+                                            str(tag_result.get("language") or result.get("language") or ""),
+                                            "sensevoice-audio",
+                                            replace=True,
+                                        )
+                                        conn.execute(
+                                            "INSERT INTO media_operations (media_id, operation, detail) VALUES (?, 'audio_tag', ?)",
+                                            (
+                                                int(row["id"]),
+                                                f"engine=sensevoice-gguf mode={audio_tag_mode} tags={tags_inserted}",
+                                            ),
+                                        )
+                                        conn.commit()
+                                    elif tag_result:
+                                        warnings.append(
+                                            {
+                                                "id": row["id"],
+                                                "warning": "sensevoice audio tag failed",
+                                                "detail": tag_result.get("error", ""),
+                                            }
+                                        )
+                            except Exception as tag_exc:
+                                conn.rollback()
                                 warnings.append(
                                     {
                                         "id": row["id"],
-                                        "warning": "ASR returned transcript without usable timestamps",
+                                        "warning": "audio tag post-processing failed",
+                                        "detail": repr(tag_exc),
                                     }
                                 )
-                    actual_engine = str(result.get("engine") or transcript_engine)
-                    actual_model = str(
-                        result.get("model") or os.environ.get("SENSEVOICE_GGUF_MODEL", "SenseVoiceSmall.gguf")
-                    )
-                    save_transcript(
-                        conn,
-                        int(row["id"]),
-                        result,
-                        actual_model,
-                        include_text_tags=audio_tag_mode != "off",
-                    )
-                    has_text_without_timing = bool(
-                        str(result.get("text") or "").strip()
-                        and not timed_transcript_segments(result.get("segments") or [])
-                        and generate_timed_subtitles
-                    )
-                    if has_text_without_timing:
-                        timing_error = "transcript has text but no usable timestamps"
-                        conn.execute(
-                            """
-                            UPDATE media_transcription_state
-                            SET engine=?, model=?
-                            WHERE media_id=? AND fingerprint=?
-                            """,
-                            (actual_engine, actual_model, media_id, fingerprint),
-                        )
-                        record_transcription_failure(
-                            conn,
-                            media_id,
-                            fingerprint,
-                            timing_error,
-                        )
-                        errors.append({"id": media_id, "error": timing_error})
-                    else:
-                        record_transcription_succeeded(
-                            conn,
-                            media_id,
-                            fingerprint,
-                            engine=actual_engine,
-                            model=actual_model,
-                        )
-                    conn.commit()
-                    if (
-                        result.get("engine") != "sensevoice-gguf"
-                        and audio_tag_mode in {"sensevoice-sample", "sensevoice-full"}
-                        and sensevoice_available
-                    ):
-                        try:
-                            tag_wav = wav
-                            if audio_tag_mode == "sensevoice-sample" and audio_tag_sample_seconds > 0:
-                                tag_wav = tmp_root / f"{row['id']}.tags.wav"
-                                tag_ok, tag_audio_error = extract_audio_wav(
-                                    path, tag_wav, audio_tag_sample_seconds
-                                )
-                                if not tag_ok:
-                                    warnings.append(
-                                        {
-                                            "id": row["id"],
-                                            "warning": "audio tag sample failed",
-                                            "detail": tag_audio_error,
-                                        }
-                                    )
-                                    tag_wav = None
-                            if tag_wav is not None:
-                                tag_result = transcribe_with_sensevoice_gguf(tag_wav)
-                                if tag_result and tag_result.get("ok"):
-                                    tags_inserted = save_audio_tags(
-                                        conn,
-                                        int(row["id"]),
-                                        str(tag_result.get("tag_text") or tag_result.get("text") or ""),
-                                        str(tag_result.get("language") or result.get("language") or ""),
-                                        "sensevoice-audio",
-                                        replace=True,
-                                    )
-                                    conn.execute(
-                                        "INSERT INTO media_operations (media_id, operation, detail) VALUES (?, 'audio_tag', ?)",
-                                        (
-                                            int(row["id"]),
-                                            f"engine=sensevoice-gguf mode={audio_tag_mode} tags={tags_inserted}",
-                                        ),
-                                    )
-                                    conn.commit()
-                                elif tag_result:
-                                    warnings.append(
-                                        {
-                                            "id": row["id"],
-                                            "warning": "sensevoice audio tag failed",
-                                            "detail": tag_result.get("error", ""),
-                                        }
-                                    )
-                        except Exception as tag_exc:
-                            conn.rollback()
-                            warnings.append(
-                                {
-                                    "id": row["id"],
-                                    "warning": "audio tag post-processing failed",
-                                    "detail": repr(tag_exc),
-                                }
-                            )
-                    processed += 1
-                    segment_count += len(result.get("segments") or [])
-                    if timed_transcript_segments(result.get("segments") or []):
-                        timed_count += 1
-                except Exception as exc:
-                    fail_row(row, repr(exc))
+                        processed += 1
+                        segment_count += len(result.get("segments") or [])
+                        if timed_transcript_segments(result.get("segments") or []):
+                            timed_count += 1
+                    except Exception as exc:
+                        fail_row(row, repr(exc))
+                finally:
+                    if tag_wav is not None and tag_wav != wav:
+                        tag_wav.unlink(missing_ok=True)
+                    wav.unlink(missing_ok=True)
                 print(
                     "TGMM_PROGRESS "
                     + json.dumps(

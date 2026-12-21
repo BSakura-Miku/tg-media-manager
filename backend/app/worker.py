@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 import signal
+import subprocess
 import threading
 from contextlib import contextmanager
 
@@ -102,11 +103,20 @@ def main():
 
         def shutdown(*_):
             stop.set()
-            if jobs.active_process is not None and jobs.active_process.poll() is None:
+            proc = jobs.active_process
+            if proc is not None and proc.poll() is None:
                 try:
-                    os.killpg(jobs.active_process.pid, signal.SIGTERM)
+                    os.killpg(proc.pid, signal.SIGTERM)
                 except ProcessLookupError:
                     pass
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
             raise SystemExit(0)
 
         signal.signal(signal.SIGTERM, shutdown)

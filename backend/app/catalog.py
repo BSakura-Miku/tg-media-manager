@@ -187,6 +187,32 @@ def restore_media(media_id: int):
     return {"ok": True, "media_id": media_id}
 
 
+def apply_media_exclusions(conn, clauses: list[str], terms: tuple[str, ...]) -> None:
+    """Filter whole media IDs, including on the keyword fallback and count paths."""
+    needles = tuple(dict.fromkeys(term.casefold() for term in terms if term))
+    if not needles:
+        return
+
+    def excluded(*fields):
+        text = " ".join(field for field in fields if field).casefold()
+        return any(needle in text for needle in needles)
+
+    conn.create_function("tgmm_excluded", -1, excluded, deterministic=True)
+    clauses.extend([
+        """NOT tgmm_excluded(m.filename, m.original_name, m.relative_path, m.author,
+                              m.person, m.scene, m.source)""",
+        """NOT EXISTS (SELECT 1 FROM media_tags t WHERE t.media_id=m.id
+                       AND t.state!='rejected' AND tgmm_excluded(t.tag))""",
+        """NOT EXISTS (SELECT 1 FROM media_transcripts tr WHERE tr.media_id=m.id
+                       AND tgmm_excluded(tr.text))""",
+        """NOT EXISTS (SELECT 1 FROM media_subtitle_chunks c WHERE c.media_id=m.id
+                       AND tgmm_excluded(c.text))""",
+        """NOT EXISTS (SELECT 1 FROM media_embeddings x WHERE x.media_id=m.id
+                       AND x.kind IN ('text','subtitle','tag','bge_text','clip_image')
+                       AND tgmm_excluded(x.text))""",
+    ])
+
+
 def media_query(
     q: str = "",
     media_type: str = "all",
@@ -204,6 +230,7 @@ def media_query(
     randomize: bool = False,
     random_seed: int = 0,
     after_id: int = 0,
+    exclude_terms: tuple[str, ...] = (),
 ) -> dict:
     clauses = ["m.missing_since IS NULL", "m.risk_state!='deleted'"]
     params: list[object] = []
@@ -256,12 +283,6 @@ def media_query(
         )
         like = f"%{q}%"
         params.extend([like, like, like, like, like, like, like, like, like])
-    if q:
-        from .fulltext import restrict
-
-        with connect() as conn:
-            restrict(conn, q, clauses, params)
-    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     if randomize:
         seed = abs(int(random_seed or 0)) % 2147483647
         if seed == 0:
@@ -271,6 +292,12 @@ def media_query(
     else:
         order = "m.mtime DESC, m.id DESC"
     with connect() as conn:
+        if q:
+            from .fulltext import restrict
+
+            restrict(conn, q, clauses, params)
+        apply_media_exclusions(conn, clauses, exclude_terms)
+        where = f"WHERE {' AND '.join(clauses)}"
         total = int(conn.execute(f"SELECT COUNT(*) AS c FROM media_items m {where}", params).fetchone()["c"])
         if randomize and after_id:
             rank = ((after_id * 1103515245) + seed) % 2147483647

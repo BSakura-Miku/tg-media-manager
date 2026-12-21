@@ -1,11 +1,17 @@
 from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, StrictBool
 
 from .catalog import restore_media, soft_delete_media
 from .db import connect, get_settings, rows_to_dicts
 from .fulltext import enabled
+from .jobs import create_job
 from .sources import output_root
 
 router = APIRouter()
+
+
+class ForceRebuildRequest(BaseModel):
+    confirm: StrictBool = False
 
 
 @router.get("/api/library/status")
@@ -46,6 +52,17 @@ def library_status():
             "fulltext": enabled(conn),
             "queued": queued,
         }
+
+
+@router.post("/api/library/force-rebuild", status_code=202)
+def api_force_rebuild(req: ForceRebuildRequest) -> dict:
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required to force rebuild metadata index")
+    try:
+        job_id = create_job("index-metadata", options={"allow_shrink": True})
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"ok": True, "queued": True, "id": job_id, "command": "index-metadata", "allow_shrink": True}
 
 
 @router.get("/api/recycle-bin")

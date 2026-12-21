@@ -64,6 +64,38 @@ def check(page, origin, password):
     button.click()
     page.locator(".recovery .notice").wait_for()
     assert api.get(origin + "/api/recycle-bin").json() == []
+    # Hold an edit response until another media item is already on screen.
+    page.goto(origin + "/#library")
+    page.locator(".mediaCardOpen").first.click()
+    title = page.locator("#media-viewer-title")
+    draft = page.locator(".tagEditForm input").first
+    favorite = page.locator(".viewerActions button").first
+    page.locator(".viewerActions button:first-child:enabled").wait_for()
+    first = title.get_attribute("title")
+    first_id = page.locator(".viewerActions a[download]").get_attribute("href").split("/")[-2]
+    draft.fill("draft for previous item")
+    page.evaluate("""() => {
+      const fetch = window.fetch;
+      window.fetch = async (...args) => {
+        const response = await fetch(...args);
+        if (String(args[0]).endsWith('/favorite')) {
+          await new Promise(resolve => { window.finishFavorite = resolve; });
+        }
+        return response;
+      };
+    }""")
+    favorite.click()
+    page.wait_for_function("typeof window.finishFavorite === 'function'")
+    page.locator(".stageNavBtn.next").click()
+    page.locator(".viewerActions button:first-child:enabled").wait_for()
+    second = title.get_attribute("title")
+    assert second != first and not draft.input_value()
+    with page.expect_response(lambda r: r.url.endswith("/api/media/" + str(first_id))):
+        page.evaluate("window.finishFavorite()")
+    page.wait_for_timeout(200)
+    assert title.get_attribute("title") == second
+    page.keyboard.press("Escape")
+    title.wait_for(state="detached")
     for width in (1366, 390):
         page.set_viewport_size({"width": width, "height": 850})
         for name in PAGES:

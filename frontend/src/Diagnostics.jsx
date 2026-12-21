@@ -1,6 +1,10 @@
-import { RefreshCw, Camera } from 'lucide-react';
+import { RefreshCw, Camera, Search, XCircle } from 'lucide-react';
 import { Empty, prettyNumber } from './shared.jsx';
-import React from 'react';
+import { api } from './api.js';
+import { diagnosticsBucketMeta } from './appLogic.js';
+import { MediaGrid } from './MediaGrid.jsx';
+import { ModalPortal } from './MediaViewer.jsx';
+import React, { useState } from 'react';
 
 export function DiagnosticsPanel({ diagnostics, refresh, start, busy, t }) {
   const coverage = diagnostics?.coverage || [];
@@ -9,6 +13,27 @@ export function DiagnosticsPanel({ diagnostics, refresh, start, busy, t }) {
   const privacy = diagnostics?.privacy || {};
   const missingModels = diagnostics?.models?.missing || [];
   const failures = diagnostics?.recent_failed_jobs || [];
+  const [inspectBucket, setInspectBucket] = useState(null);
+  const [inspectData, setInspectData] = useState(null);
+  const [inspectLoading, setInspectLoading] = useState(false);
+  const [inspectError, setInspectError] = useState('');
+  async function openBucket(idOrBucket, fallbackTitle) {
+    const meta = diagnosticsBucketMeta(idOrBucket);
+    const bucket = meta?.bucket || idOrBucket;
+    const title = t.locale === 'zh-CN' ? (meta?.labelZh || fallbackTitle) : (meta?.labelEn || fallbackTitle);
+    setInspectBucket({ bucket, title });
+    setInspectLoading(true);
+    setInspectError('');
+    try {
+      const data = await api(`/api/diagnostics/bucket/${encodeURIComponent(bucket)}?limit=80`);
+      setInspectData(data);
+    } catch (exc) {
+      setInspectError(exc.message || String(exc));
+      setInspectData(null);
+    } finally {
+      setInspectLoading(false);
+    }
+  }
   return (
     <>
       <section className="panel diagnosticsHero">
@@ -16,7 +41,7 @@ export function DiagnosticsPanel({ diagnostics, refresh, start, busy, t }) {
           <h2>{t.diagnosticsTitle}</h2>
           <p>{t.diagnosticsHint}</p>
         </div>
-        <button className="panelButton" onClick={refresh}><RefreshCw size={16} />{t.refreshState || t.ready}</button>
+        <button className="panelButton" onClick={() => refresh(true)}><RefreshCw size={16} />{t.refreshState || t.ready}</button>
       </section>
       <section className="panel">
         <div className="panelHead"><h2>{t.localRuntimeStatus}</h2><span>{privacy.local_only ? t.localOnly : 'remote'}</span></div>
@@ -30,14 +55,21 @@ export function DiagnosticsPanel({ diagnostics, refresh, start, busy, t }) {
       <section className="panel">
         <div className="panelHead"><h2>{t.coverage}</h2><span>{diagnostics?.generated_at || '-'}</span></div>
         {!coverage.length ? <Empty label={t.noRows} /> : <div className="diagnosticsGrid">
-          {coverage.map(item => (
-            <article className="diagnosticCard" key={item.id}>
-              <div className="diagnosticTop"><strong>{item.label}</strong><span>{item.percent}%</span></div>
-              <div className="coverageTrack"><i style={{ width: `${item.percent}%` }} /></div>
-              <p>{prettyNumber(item.ready)} / {prettyNumber(item.total)}</p>
-              {item.action && <button className="panelButton" disabled={busy} onClick={() => start(item.action)}>{t.runAction}: {t.commandNames?.[item.action] || item.action}</button>}
-            </article>
-          ))}
+          {coverage.map(item => {
+            const bucketMeta = diagnosticsBucketMeta(item.id);
+            const missingCount = Math.max(0, Number(item.total || 0) - Number(item.ready || 0));
+            return (
+              <article className="diagnosticCard" key={item.id}>
+                <div className="diagnosticTop"><strong>{item.label}</strong><span>{item.percent}%</span></div>
+                <div className="coverageTrack"><i style={{ width: `${item.percent}%` }} /></div>
+                <p>{prettyNumber(item.ready)} / {prettyNumber(item.total)}</p>
+                <div className="diagnosticActions">
+                  {item.action && <button className="panelButton" disabled={busy} onClick={() => start(item.action)}>{t.runAction}: {t.commandNames?.[item.action] || item.action}</button>}
+                  {bucketMeta && missingCount > 0 && <button type="button" className="panelButton" onClick={() => openBucket(item.id, item.label)}><Search size={14} />{t.inspectMissing || 'Inspect'}</button>}
+                </div>
+              </article>
+            );
+          })}
         </div>}
       </section>
       <section className="panel">
@@ -95,6 +127,29 @@ export function DiagnosticsPanel({ diagnostics, refresh, start, busy, t }) {
           ))}
         </div>}
       </section>
+      {inspectBucket && (
+        <ModalPortal>
+          <div className="viewerBackdrop" role="dialog" aria-modal="true" onMouseDown={event => { if (event.target === event.currentTarget) setInspectBucket(null); }}>
+            <div className="viewerPanel diagnosticsModal" onMouseDown={event => event.stopPropagation()}>
+              <div className="viewerHead">
+                <h2>{inspectBucket.title} ({prettyNumber(inspectData?.total || 0)})</h2>
+                <button type="button" className="iconButton" onClick={() => setInspectBucket(null)} aria-label={t.close}><XCircle size={18} /></button>
+              </div>
+              {inspectLoading && <div className="hintBox compact"><span>{t.loading}</span></div>}
+              {inspectError && <div className="alert compact" role="alert">{inspectError}</div>}
+              {!inspectLoading && !inspectError && (
+                <MediaGrid
+                  items={inspectData?.items || []}
+                  mediaZoom={240}
+                  onDeleted={() => openBucket(inspectBucket.bucket, inspectBucket.title)}
+                  onPatched={() => {}}
+                  t={t}
+                />
+              )}
+            </div>
+          </div>
+        </ModalPortal>
+      )}
     </>
   );
 }

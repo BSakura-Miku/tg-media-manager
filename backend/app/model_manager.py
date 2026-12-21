@@ -15,7 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 
 from .db import get_settings
 
@@ -209,7 +209,7 @@ MODEL_REGISTRY = {
         "kind": "runtime-cache",
         "description": "Fast speech-to-text model for previews and low-power machines.",
         "description_zh": "适合预览和低功耗机器的快速语音转文字模型。",
-        "path": "whisper",
+        "path": "whisper/small",
         "command": "faster-whisper",
         "model": "small",
         "recommended": False,
@@ -220,7 +220,7 @@ MODEL_REGISTRY = {
         "kind": "runtime-cache",
         "description": "Balanced multilingual model used by the stable subtitle pipeline.",
         "description_zh": "稳定字幕链路使用的多语言均衡模型，质量明显高于 base。",
-        "path": "whisper",
+        "path": "whisper/medium",
         "command": "faster-whisper",
         "model": "medium",
         "recommended": True,
@@ -232,6 +232,7 @@ MODEL_REGISTRY = {
         "description": "Optional lightweight ONNX subtitle engine for CPU-friendly batch transcription.",
         "description_zh": "可选轻量 ONNX 字幕转写模型包，适合 NAS CPU 批量转写。",
         "path": "funasr-nano/model.onnx",
+        "required_files": ["model.onnx", "tokens.txt"],
         "archive_member": "",
         "official_url": "",
         "url_env": "FUNASR_NANO_ONNX_URL",
@@ -401,8 +402,42 @@ def _missing_required_files(path: Path, spec: dict) -> list[str]:
     return missing
 
 
+def funasr_model_ready(directory: Path) -> bool:
+    return not _missing_required_files(directory, MODEL_REGISTRY["funasr-nano-onnx"])
+
+
 def _marker_path(model_id: str) -> Path:
     return _safe_path(f".tgmm-models/{model_id}.ready")
+
+
+def _whisper_directory(name: str) -> Path:
+    if not name or Path(name).name != name or name in {".", ".."}:
+        raise ValueError("Invalid Whisper model name")
+    base = Path(_env("WHISPER_MODEL_ROOT") or model_root() / "whisper")
+    return base / name
+
+
+def resolve_whisper_model_root(model_name: str) -> str:
+    """WHISPER_MODEL_ROOT is the parent, not the cache for a specific size."""
+    dedicated = _whisper_directory(model_name)
+    if dedicated.is_dir() and any(dedicated.iterdir()):
+        return str(dedicated)
+    for parent in (dedicated.parent, model_root()):
+        if (parent / f"models--Systran--faster-whisper-{model_name}").is_dir():
+            return str(parent)
+    return str(dedicated)
+
+
+def _managed_path(path: Path) -> Path:
+    root = model_root().resolve()
+    try:
+        relative = path.relative_to(model_root())
+    except ValueError as exc:
+        raise ValueError("Model directory is not managed by this application") from exc
+    expected = root / relative
+    if expected == root or ".." in relative.parts or expected.resolve() != expected:
+        raise ValueError("Refusing indirect or shared model path")
+    return expected
 
 
 def _runtime_cache_size(spec: dict) -> tuple[int, str]:
@@ -428,11 +463,17 @@ def _runtime_cache_size(spec: dict) -> tuple[int, str]:
         size = sum(_dir_size(path) for path in paths)
         return size, "shared OpenCLIP/Torch cache"
     if command == "faster-whisper":
-        paths = [
-            root / "whisper",
-            root / f"models--Systran--faster-whisper-{spec.get('model', 'small')}",
+        dedicated = _whisper_directory(spec["model"])
+        dedicated_size = _dir_size(dedicated)
+        if dedicated_size:
+            return dedicated_size, "dedicated faster-whisper model cache"
+        legacy_model = str(spec.get("model", "small"))
+        legacy_paths = [
+            dedicated.parent / f"models--Systran--faster-whisper-{legacy_model}",
+            root / f"models--Systran--faster-whisper-{legacy_model}",
         ]
-        return sum(_dir_size(path) for path in paths), "faster-whisper cache"
+        legacy_size = sum(_dir_size(path) for path in legacy_paths)
+        return legacy_size, "legacy faster-whisper cache"
     if command == "insightface":
         path = root / str(spec["path"])
         return _dir_size(path), "InsightFace model cache"
@@ -476,20 +517,33 @@ def _configured_sha256(model_id: str, spec: dict, settings: dict | None = None) 
     )
 
 
-def _model_status(model_id: str, spec: dict) -> dict:
-    settings = get_settings()
+def _package_path(path: Path, spec: dict) -> Path:
+    # Multi-file archives name their entry point; fixed snapshots name a directory.
+    if spec.get("kind") == "archive" and spec.get("required_files"):
+        root = model_root().resolve()
+        if path.parent != root and path == root / str(spec["path"]):
+            return path.parent
+    return path
+
+
+def _model_status(model_id: str, spec: dict, settings: dict | None = None) -> dict:
+    settings = settings if settings is not None else get_settings()
     path = _safe_path(str(spec["path"]))
+    if spec.get("command") == "faster-whisper":
+        path = _whisper_directory(spec["model"])
     downloadable = spec.get("kind") in {"file", "archive"}
     url = _configured_url(model_id, spec, settings) if downloadable else ""
     url_source = _configured_url_source(model_id, spec, settings) if downloadable else ""
     sha256 = _configured_sha256(model_id, spec, settings) if downloadable else ""
     present = _is_present(path, str(spec["kind"]))
-    bytes_used = _dir_size(path)
+    package = _package_path(path, spec)
+    bytes_used = _dir_size(package)
     size_note = ""
-    missing_files = _missing_required_files(path, spec)
+    missing_files = _missing_required_files(package, spec)
     if spec.get("required_files"):
         present = not missing_files
-        size_note = "complete controlled snapshot" if present else f"missing {len(missing_files)} required files"
+        ready_note = "complete model archive" if spec.get("kind") == "archive" else "complete controlled snapshot"
+        size_note = ready_note if present else f"missing {len(missing_files)} required files"
     if spec["kind"] == "runtime-cache" and spec.get("command") in {"openclip", "faster-whisper"}:
         bytes_used, size_note = _runtime_cache_size(spec)
         present = _marker_path(model_id).exists() and bytes_used > 0
@@ -525,7 +579,7 @@ def model_catalog() -> dict:
     return {
         "root": str(root),
         "manifest_url": _redact_url(settings.get("model_manifest_url", "").strip() or _env("MODEL_MANIFEST_URL")),
-        "models": [_model_status(model_id, spec) for model_id, spec in MODEL_REGISTRY.items()],
+        "models": [_model_status(model_id, spec, settings=settings) for model_id, spec in MODEL_REGISTRY.items()],
     }
 
 
@@ -533,23 +587,44 @@ def delete_model(model_id: str) -> dict:
     spec = MODEL_REGISTRY.get(model_id)
     if not spec:
         raise ValueError("Unknown model")
-    path = _safe_path(str(spec["path"]))
-    marker = _marker_path(model_id)
-    if spec["kind"] == "runtime-cache" and spec.get("command") in {"openclip", "faster-whisper"}:
+    target = model_root() / str(spec["path"])
+    if spec.get("command") == "faster-whisper":
+        target = _whisper_directory(spec["model"])
+        if target != model_root() / spec["path"]:
+            raise ValueError("Refusing to delete a custom Whisper cache")
+    path = _managed_path(target)
+    marker = _managed_path(model_root() / ".tgmm-models" / f"{model_id}.ready")
+    if spec["kind"] == "runtime-cache" and spec.get("command") == "openclip":
         deleted = False
         if marker.exists():
             marker.unlink()
             deleted = True
         return {"ok": True, "deleted": deleted, "path": str(path), "note": "shared runtime cache kept; readiness marker removed"}
-    if not path.exists():
-        return {"ok": True, "deleted": False, "path": str(path)}
-    if path.is_dir():
-        shutil.rmtree(path)
+    if spec["kind"] == "runtime-cache" and spec.get("command") == "faster-whisper":
+        deleted = False
+        root_resolved = model_root().resolve()
+        if path.exists() and path != root_resolved and path != root_resolved / "whisper":
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+            deleted = True
+        if marker.exists():
+            marker.unlink()
+            deleted = True
+        return {"ok": True, "deleted": deleted, "path": str(path), "note": "dedicated faster-whisper directory removed"}
+    target = _package_path(path, spec)
+    if spec.get("kind") == "archive" and spec.get("required_files") and target == path:
+        raise RuntimeError("Refusing to delete an indirect or shared model directory")
+    if not target.exists():
+        return {"ok": True, "deleted": False, "path": str(target)}
+    if target.is_dir():
+        shutil.rmtree(target)
     else:
-        path.unlink()
+        target.unlink()
     if marker.exists():
         marker.unlink()
-    return {"ok": True, "deleted": True, "path": str(path)}
+    return {"ok": True, "deleted": True, "path": str(target)}
 
 
 def _progress(stage: str, processed: int, total: int, current: str = "") -> None:
@@ -622,33 +697,100 @@ def _download_archive(model_id: str, spec: dict) -> dict:
     url, sha256 = _download_configuration(model_id, spec, settings)
     path = _safe_path(str(spec["path"]))
     path.parent.mkdir(parents=True, exist_ok=True)
-    member_name = str(spec.get("archive_member") or path.name)
+    member_name = str(spec.get("archive_member") or "").strip()
+    limit = max_download_bytes()
     with TemporaryDirectory(prefix="tgmm_model_") as tmpdir:
         archive = Path(tmpdir) / "model-archive.tar.gz"
         _stream_download(url, archive, archive.name)
         _verify_sha256(archive, sha256)
         with tarfile.open(archive, "r:gz") as tar:
-            selected = None
-            for member in tar.getmembers():
-                if Path(member.name).name == member_name and member.isfile():
-                    selected = member
-                    break
-            if selected is None:
-                raise RuntimeError(f"{member_name} not found in downloaded archive")
-            extracted = tar.extractfile(selected)
-            if extracted is None:
-                raise RuntimeError(f"Unable to extract {member_name}")
-            part = path.with_suffix(path.suffix + ".part")
+            if member_name:
+                selected = None
+                for member in tar.getmembers():
+                    if Path(member.name).name == member_name and member.isfile():
+                        selected = member
+                        break
+                if selected is None:
+                    raise RuntimeError(f"{member_name} not found in downloaded archive")
+                extracted = tar.extractfile(selected)
+                if extracted is None:
+                    raise RuntimeError(f"Unable to extract {member_name}")
+                part = path.with_suffix(path.suffix + ".part")
+                try:
+                    with part.open("wb") as fh:
+                        _copy_limited(extracted, fh, limit)
+                    part.chmod(0o755)
+                    part.replace(path)
+                except BaseException:
+                    part.unlink(missing_ok=True)
+                    raise
+                _progress("model-download", 1, 1, path.name)
+                return {"ok": True, "model": model_id, "path": str(path), "bytes": path.stat().st_size}
+
+            target_dir = path.parent
+            if target_dir == model_root().resolve() or path != model_root().resolve() / spec["path"]:
+                raise RuntimeError("Refusing to replace an indirect or shared model directory")
+            staging = Path(mkdtemp(prefix=f".{target_dir.name}.part-", dir=target_dir.parent))
             try:
-                with part.open("wb") as fh:
-                    _copy_limited(extracted, fh, max_download_bytes())
-                part.chmod(0o755)
-                part.replace(path)
+                file_entries: list[tuple[tarfile.TarInfo, tuple[str, ...]]] = []
+                for member in tar.getmembers():
+                    if member.issym() or member.islnk():
+                        raise RuntimeError(f"Archive contains unsupported link entry: {member.name}")
+                    raw_path = Path(member.name)
+                    if raw_path.is_absolute() or ".." in raw_path.parts:
+                        raise RuntimeError(f"Archive contains unsafe path: {member.name}")
+                    if not member.isfile():
+                        continue
+                    parts = tuple(part for part in raw_path.parts if part not in ("", "."))
+                    if not parts:
+                        continue
+                    file_entries.append((member, parts))
+                if not file_entries:
+                    raise RuntimeError("Downloaded archive contains no regular files")
+                first_parts = {parts[0] for _, parts in file_entries}
+                strip_top = len(first_parts) == 1 and all(len(parts) > 1 for _, parts in file_entries)
+                extracted_total = 0
+                for member, parts in file_entries:
+                    rel_parts = parts[1:] if strip_top else parts
+                    dest = (staging / Path(*rel_parts)).resolve()
+                    if not dest.is_relative_to(staging.resolve()):
+                        raise RuntimeError(f"Archive entry escapes staging directory: {member.name}")
+                    extracted = tar.extractfile(member)
+                    if extracted is None:
+                        raise RuntimeError(f"Unable to extract {member.name}")
+                    remaining = limit - extracted_total
+                    if remaining <= 0:
+                        raise RuntimeError(f"Extracted model exceeds configured limit of {limit} bytes")
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with dest.open("wb") as fh:
+                        extracted_total += _copy_limited(extracted, fh, remaining)
+                expected_file = staging / path.name
+                if not expected_file.is_file() or expected_file.stat().st_size <= 0:
+                    raise RuntimeError(f"{path.name} not found in downloaded archive")
+                missing = _missing_required_files(staging, MODEL_REGISTRY.get(model_id, spec))
+                if missing:
+                    raise RuntimeError(f"Model archive is incomplete; missing {', '.join(missing)}")
+                backup = target_dir.with_name(f".{target_dir.name}.backup")
+                if backup.exists() or backup.is_symlink():
+                    raise RuntimeError("Previous model backup exists; inspect before retrying")
+                if target_dir.exists():
+                    target_dir.replace(backup)
+                try:
+                    staging.replace(target_dir)
+                except BaseException:
+                    if backup.exists() and not target_dir.exists():
+                        backup.replace(target_dir)
+                    raise
+                if backup.exists():
+                    if backup.is_dir():
+                        shutil.rmtree(backup)
+                    else:
+                        backup.unlink()
             except BaseException:
-                part.unlink(missing_ok=True)
+                shutil.rmtree(staging, ignore_errors=True)
                 raise
     _progress("model-download", 1, 1, path.name)
-    return {"ok": True, "model": model_id, "path": str(path), "bytes": path.stat().st_size}
+    return {"ok": True, "model": model_id, "path": str(path), "bytes": _dir_size(target_dir)}
 
 
 def _download_fixed_snapshot(model_id: str, spec: dict) -> dict:
@@ -742,10 +884,12 @@ def _run_cache_command(model_id: str, spec: dict) -> dict:
             "print('ok', flush=True)\n"
         )
     elif command == "faster-whisper":
+        env["TGMM_WHISPER_DOWNLOAD_DIR"] = str(_managed_path(_whisper_directory(spec["model"])))
         code = (
             "from faster_whisper import WhisperModel\n"
             "import os\n"
-            "root=os.path.join(os.environ.get('MODEL_ROOT','/models'),'whisper')\n"
+            "root=os.environ['TGMM_WHISPER_DOWNLOAD_DIR']\n"
+            "os.makedirs(root, exist_ok=True)\n"
             f"print('downloading faster-whisper {spec['model']}', flush=True)\n"
             f"WhisperModel({spec['model']!r}, device='cpu', compute_type='int8', download_root=root)\n"
             "print('ok', flush=True)\n"

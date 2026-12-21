@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -17,9 +18,51 @@ except Exception:  # pragma: no cover - optional runtime dependency
 
 MEDIA_THUMB_CACHE = "media_thumbs_v8"
 THUMB_SIZE = (900, 900)
+THUMB_HEALTH_VERSION = "health-v2"
 
 ProgressCallback = Callable[[str, int, int, str], None]
 CancelCheck = Callable[[], bool]
+
+
+def thumbnail_health_marker(thumb: Path) -> Path:
+    return thumb.with_name(f"{thumb.name}.ok")
+
+
+def thumbnail_signature(thumb: Path) -> str:
+    stat = thumb.stat()
+    return f"{THUMB_HEALTH_VERSION}:{stat.st_size}:{stat.st_mtime_ns}"
+
+
+def remove_thumbnail_health_marker(thumb: Path) -> None:
+    try:
+        thumbnail_health_marker(thumb).unlink()
+    except OSError:
+        pass
+
+
+def mark_thumbnail_healthy(thumb: Path) -> None:
+    try:
+        marker = thumbnail_health_marker(thumb)
+        marker.write_text(thumbnail_signature(thumb), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def cached_thumbnail_is_healthy(thumb: Path) -> bool:
+    if not thumb.exists():
+        remove_thumbnail_health_marker(thumb)
+        return False
+    marker = thumbnail_health_marker(thumb)
+    try:
+        if marker.exists() and marker.read_text(encoding="utf-8").strip() == thumbnail_signature(thumb):
+            return True
+    except OSError:
+        pass
+    if thumbnail_is_healthy(thumb):
+        mark_thumbnail_healthy(thumb)
+        return True
+    remove_thumbnail_health_marker(thumb)
+    return False
 
 
 def thumbnail_is_healthy(src: Path) -> bool:
@@ -81,37 +124,68 @@ def write_photo_thumbnail(src: Path, dest: Path) -> bool:
     return False
 
 
+def _video_duration(src: Path) -> float:
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(src),
+            ],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        return max(0.0, float(proc.stdout.strip() or "0"))
+    except (ValueError, subprocess.SubprocessError, OSError):
+        return 0.0
+
+
 def write_video_thumbnail(src: Path, dest: Path) -> bool:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(f".{dest.stem}.tmp{dest.suffix}")
-    try:
-        tmp.unlink()
-    except OSError:
-        pass
+    duration = _video_duration(src)
+    if duration >= 6:
+        seek_points = [3.0, 0.5]
+    elif duration > 0.4:
+        seek_points = [min(1.0, round(duration * 0.25, 2)), 0.0]
+    else:
+        seek_points = [0.0]
     # Intentionally software decode here. This repair path is used when VAAPI/QSV
     # produced tinted or banded previews.
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-ss",
-        "3",
-        "-i",
-        str(src),
-        "-frames:v",
-        "1",
-        "-vf",
-        "thumbnail,scale='min(900,iw)':-2",
-        "-q:v",
-        "4",
-        str(tmp),
-    ]
-    try:
-        proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45)
-        if proc.returncode == 0 and thumbnail_is_healthy(tmp):
-            tmp.replace(dest)
-            return True
-    except (subprocess.SubprocessError, OSError):
-        pass
+    for seek in seek_points:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-ss",
+            str(seek),
+            "-i",
+            str(src),
+            "-frames:v",
+            "1",
+            "-vf",
+            "thumbnail,scale='min(900,iw)':-2",
+            "-q:v",
+            "4",
+            str(tmp),
+        ]
+        try:
+            proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45)
+            if proc.returncode == 0 and thumbnail_is_healthy(tmp):
+                tmp.replace(dest)
+                return True
+        except (subprocess.SubprocessError, OSError):
+            continue
     try:
         tmp.unlink()
     except OSError:
@@ -133,14 +207,22 @@ def thumbnail_health_summary(root: Path | None = None, sample_limit: int = 300) 
             (str(root), int(max(1, sample_limit))),
         ).fetchall()
     cache_dir = root / "_MANIFESTS" / MEDIA_THUMB_CACHE
-    cached = sum(1 for _ in cache_dir.rglob("*.jpg")) if cache_dir.exists() else 0
+    cached = 0
+    if cache_dir.exists():
+        try:
+            with os.scandir(cache_dir) as entries:
+                for entry in entries:
+                    if entry.is_file() and entry.name.lower().endswith((".jpg", ".jpeg")):
+                        cached += 1
+        except OSError:
+            cached = 0
     checked = healthy = unhealthy = missing = 0
     for row in rows:
         checked += 1
         thumb = thumbnail_path(root, int(row["id"]))
         if not thumb.exists():
             missing += 1
-        elif thumbnail_is_healthy(thumb):
+        elif cached_thumbnail_is_healthy(thumb):
             healthy += 1
         else:
             unhealthy += 1
@@ -211,6 +293,7 @@ def repair_thumbnail_cache(
                 thumb.unlink()
             except OSError:
                 pass
+            thumb.with_name(f"{thumb.name}.ok").unlink(missing_ok=True)
             ok = write_photo_thumbnail(src, thumb) if row["media_type"] == "photo" else write_video_thumbnail(src, thumb) if row["media_type"] == "video" else False
             if ok:
                 repaired += 1

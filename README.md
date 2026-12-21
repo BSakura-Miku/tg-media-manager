@@ -1,6 +1,6 @@
 # TG Media Manager
 
-**v2.0.0** · [升级、运维与回滚说明](docs/v2-upgrade.md)
+**v2.1.0** · [升级、运维与回滚说明](docs/v2-upgrade.md)
 
 Local Dockerized manager for a Telegram-downloaded media library.
 
@@ -94,10 +94,10 @@ The NAS image can also be transferred without Docker Hub:
 
 ```bash
 docker buildx build --platform linux/amd64 \
-  --build-arg APP_SEMVER=2.0.0 \
-  -t tg-media-manager:2.0.0-amd64 \
+  --build-arg APP_SEMVER=2.1.0 \
+  -t tg-media-manager:2.1.0-amd64 \
   -f docker/Dockerfile.clip --load .
-docker save tg-media-manager:2.0.0-amd64 -o /tmp/tg-media-manager-2.0.0.tar
+docker save tg-media-manager:2.1.0-amd64 -o /tmp/tg-media-manager-2.1.0.tar
 ```
 
 Back up the database before changing the image. Because SQLite runs in WAL

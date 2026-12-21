@@ -6,6 +6,7 @@ import tempfile
 from pathlib import Path
 
 SEED = """
+import hashlib, json
 from pathlib import Path
 from backend.app import db, metadata
 root = Path('/media')
@@ -16,8 +17,10 @@ metadata.rebuild_metadata_index(root)
 metadata.set_manual_author(1, 'Manual')
 metadata.set_media_favorite(1, True)
 with db.connect() as conn:
-    conn.execute("UPDATE media_items SET sha256='legacy-sampled-digest',hash8='legacy'")
-    conn.execute("INSERT INTO media_transcripts(media_id,text) VALUES (1, 'fixture subtitle')")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest() if db.SCHEMA_VERSION >= 6 else "legacy-sampled-digest"
+    conn.execute("UPDATE media_items SET sha256=?,hash8=?", (digest, digest[:8]))
+    cues = json.dumps([{"start": 11, "end": 16, "text": "fixture subtitle"}])
+    conn.execute("INSERT INTO media_transcripts(media_id,text,segments_json) VALUES (1, 'fixture subtitle',?)", (cues,))
 print('Initial schema', db.SCHEMA_VERSION)
 """
 
@@ -32,7 +35,12 @@ db.init_db()
 backup, = list(Path('/data/backups').glob('*before-v*.sqlite3'))
 verify_backup(backup)
 with db.connect() as conn:
-    assert conn.execute("SELECT sha256 FROM media_items").fetchone()[0] == ''
+    import sqlite3
+    with sqlite3.connect(backup) as previous:
+        old_version = previous.execute("SELECT version FROM schema_version").fetchone()[0]
+        old_hash = previous.execute("SELECT sha256 FROM media_items").fetchone()[0]
+    assert conn.execute("SELECT sha256 FROM media_items").fetchone()[0] == (old_hash if old_version >= 6 else "")
+    assert conn.execute("SELECT start_seconds FROM media_subtitle_chunks").fetchone()[0] == 11
 jobs.create_job('index-metadata')
 jobs.create_job('hash-backfill')
 jobs.create_job('diagnose-search')

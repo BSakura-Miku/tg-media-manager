@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 
@@ -58,31 +59,74 @@ def journal(root: Path):
             CREATE UNIQUE INDEX IF NOT EXISTS one_move_per_target ON file_moves(dst) WHERE state='pending';
         """)
         if os.environ.get("APP_DB"):
-            record = conn.execute("SELECT value FROM settings WHERE key=?", (f"library_id:{root}",)).fetchone()
-            if record and (root / "_MANIFESTS/.tgmm-library").read_text().strip() != record[0]:
+            resolved = root.resolve()
+            record = conn.execute("SELECT value FROM settings WHERE key=?", (f"library_id:{resolved}",)).fetchone()
+            if record and (resolved / "_MANIFESTS/.tgmm-library").read_text().strip() != record[0]:
                 raise OSError("Library identity mismatch")
         yield conn
     finally:
         conn.close()
 
 
-def transfer(src, dst, expected):
-    # link is atomic and refuses existing destinations, even on concurrent writes.
-    try:
-        os.link(src, dst)
-    except OSError as exc:
-        if exc.errno not in (errno.EXDEV, errno.EPERM, errno.ENOTSUP, errno.ENOSYS, errno.EOPNOTSUPP):
-            raise
-        with src.open("rb") as source, dst.open("xb") as target:
-            shutil.copyfileobj(source, target, 4 << 20)
-            target.flush()
-            os.fsync(target.fileno())
-        shutil.copystat(src, dst)
-        if digest(src) != expected:
-            raise ValueError("Source changed while copying")
-    if digest(dst) != expected:
-        raise ValueError("Destination verification failed")
-    src.unlink()
+_NO_LINK = {errno.EXDEV, errno.EPERM, errno.ENOTSUP, errno.ENOSYS, errno.EOPNOTSUPP}
+
+
+def _check_identity(path: Path, expected: os.stat_result):
+    current = path.lstat()
+    if (
+        not os.path.samestat(expected, current)
+        or current.st_size != expected.st_size
+        or current.st_mtime_ns != expected.st_mtime_ns
+    ):
+        raise ValueError("File changed during transfer")
+
+
+def _copy_exclusive(source, dst: Path, metadata: os.stat_result | None = None) -> os.stat_result:
+    with dst.open("xb") as target:
+        shutil.copyfileobj(source, target, 4 << 20)
+        target.flush()
+        if metadata is not None:
+            # Use the open descriptor: the public path may now refer to another file.
+            os.fchmod(target.fileno(), metadata.st_mode & 0o777)
+            os.utime(target.fileno(), ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+        os.fsync(target.fileno())
+        return os.fstat(target.fileno())
+
+
+def transfer(src: Path, dst: Path, expected: str):
+    # Only clean up a private staging area. A public name may already have
+    # been replaced by another writer by the time verification fails.
+    with src.open("rb") as source, TemporaryDirectory(dir=dst.parent, prefix=".tgmm-") as tmp:
+        original = os.fstat(source.fileno())
+        staged = Path(tmp) / "payload"
+        try:
+            os.link(src, staged)
+        except OSError as exc:
+            if exc.errno not in _NO_LINK:
+                raise
+            _copy_exclusive(source, staged)
+            shutil.copystat(src, staged)
+            if digest(src) != expected:
+                raise ValueError("Source changed while copying")
+        verified = staged.lstat()
+        if digest(staged) != expected:
+            raise ValueError("Destination verification failed")
+        _check_identity(staged, verified)
+        _check_identity(src, original)
+        try:
+            os.link(staged, dst)
+        except OSError as exc:
+            if exc.errno not in _NO_LINK:
+                raise
+            # Some shares support no hard links. An ambiguous public copy
+            # must be left for journal reconciliation, never blindly removed.
+            with staged.open("rb") as payload:
+                verified = _copy_exclusive(payload, dst, original)
+            if digest(dst) != expected:
+                raise ValueError("Destination verification failed")
+        _check_identity(dst, verified)
+        _check_identity(src, original)
+        src.unlink()
 
 
 def finalize(conn, row):

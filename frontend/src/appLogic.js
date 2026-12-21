@@ -71,7 +71,18 @@ export function jobNeedsAttention(job, now = Date.now()) {
   return jobKind(job, now) !== 'completed';
 }
 
-export function buildQuickFindPreset(value, baseFilters = DEFAULT_MEDIA_FILTERS) {
+export function extractQuickFindAutoFilters(value) {
+  const text = String(value || '').trim();
+  const durationMatch = text.match(/(\d+)\s*(?:分钟|min).*?(以上|大于|超过|\+)/);
+  const tagTerms = QUICK_FIND_TAG_TERMS.filter(term => text.includes(term));
+  return {
+    min_duration: durationMatch ? String(Number(durationMatch[1]) * 60) : '',
+    resolution: /4k|2160/i.test(text) ? '4K' : /1080/.test(text) ? '1080' : '',
+    tag: tagTerms.length ? tagTerms.join(',') : '',
+  };
+}
+
+export function buildQuickFindPreset(value, baseFilters = DEFAULT_MEDIA_FILTERS, previousAuto = null) {
   const text = String(value || '').trim();
   const next = {
     ...DEFAULT_MEDIA_FILTERS,
@@ -79,12 +90,14 @@ export function buildQuickFindPreset(value, baseFilters = DEFAULT_MEDIA_FILTERS)
     q: text,
     semantic: baseFilters?.semantic || 'true',
   };
-  const durationMatch = text.match(/(\d+)\s*(?:分钟|min).*?(以上|大于|超过|\+)/);
-  if (durationMatch) next.min_duration = String(Number(durationMatch[1]) * 60);
-  if (/4k|2160/i.test(text)) next.resolution = '4K';
-  if (/1080/.test(text)) next.resolution = '1080';
-  const tagTerms = QUICK_FIND_TAG_TERMS.filter(term => text.includes(term));
-  if (tagTerms.length) next.tag = tagTerms.join(',');
+  const auto = extractQuickFindAutoFilters(value);
+  ['min_duration', 'resolution', 'tag'].forEach(key => {
+    if (auto[key]) {
+      next[key] = auto[key];
+    } else if (previousAuto && previousAuto[key] && String(next[key] || '') === String(previousAuto[key])) {
+      next[key] = '';
+    }
+  });
   return next;
 }
 
@@ -185,4 +198,70 @@ export function formatFaceDistance(value) {
   if (!Number.isFinite(distance)) return '–';
   if (distance < 0.001) return '< 0.001';
   return distance.toFixed(3);
+}
+
+export function clampSeekSeconds(seconds, duration) {
+  const target = Number(seconds);
+  if (!Number.isFinite(target) || target <= 0) return 0;
+  const maxDuration = Number(duration);
+  if (Number.isFinite(maxDuration) && maxDuration > 0) {
+    return Math.min(target, maxDuration);
+  }
+  return target;
+}
+
+export function formatSeekTimestamp(seconds) {
+  const total = Math.max(0, Math.round(Number(seconds) || 0));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const pad = n => String(n).padStart(2, '0');
+  if (hours > 0) return `${hours}:${pad(minutes)}:${pad(secs)}`;
+  return `${pad(minutes)}:${pad(secs)}`;
+}
+
+export function stepMediaIndex(items, currentId, delta) {
+  if (!Array.isArray(items) || !items.length || currentId === null || currentId === undefined) return null;
+  const idx = items.findIndex(item => item?.id === currentId);
+  if (idx < 0) return null;
+  const nextIdx = idx + (Number(delta) || 0);
+  if (nextIdx < 0 || nextIdx >= items.length) return null;
+  return items[nextIdx];
+}
+
+const DIAGNOSTICS_BUCKET_MAP = Object.freeze({
+  dimensions: { bucket: 'missing_dimensions', labelEn: 'Missing dimensions', labelZh: '缺少尺寸' },
+  duration: { bucket: 'missing_duration', labelEn: 'Missing duration', labelZh: '缺少时长' },
+  resolution: { bucket: 'missing_resolution', labelEn: 'Missing resolution', labelZh: '缺少分辨率' },
+  tags: { bucket: 'missing_tags', labelEn: 'Untagged media', labelZh: '缺少标签' },
+  transcripts: { bucket: 'missing_transcripts', labelEn: 'Missing transcripts', labelZh: '缺少转写' },
+  timed_subtitles: { bucket: 'missing_timed_subtitles', labelEn: 'Missing timed subtitles', labelZh: '缺少时间轴字幕' },
+  thumbnails: { bucket: 'missing_thumbnails', labelEn: 'Missing thumbnails', labelZh: '缺少缩略图' },
+  transcription_failures: { bucket: 'transcription_failures', labelEn: 'Transcription failures', labelZh: '转写失败' },
+  review: { bucket: 'review', labelEn: 'Review queue', labelZh: '待审核队列' },
+});
+
+export function diagnosticsBucketMeta(idOrBucket) {
+  if (!idOrBucket) return null;
+  if (DIAGNOSTICS_BUCKET_MAP[idOrBucket]) return DIAGNOSTICS_BUCKET_MAP[idOrBucket];
+  return Object.values(DIAGNOSTICS_BUCKET_MAP).find(item => item.bucket === idOrBucket) || null;
+}
+
+export const PLAYBACK_RATES = Object.freeze([0.5, 0.75, 1, 1.25, 1.5, 2]);
+
+export function clampPhotoScale(scale, min = 0.5, max = 5) {
+  const value = Number(scale);
+  if (!Number.isFinite(value) || value <= 0) return 1;
+  return Math.round(Math.max(min, Math.min(max, value)) * 100) / 100;
+}
+
+export function normalizeRotation(degrees) {
+  const value = Math.round(Number(degrees) || 0);
+  return ((value % 360) + 360) % 360;
+}
+
+export function nextPlaybackRate(current) {
+  const idx = PLAYBACK_RATES.indexOf(Number(current));
+  if (idx < 0) return 1;
+  return PLAYBACK_RATES[(idx + 1) % PLAYBACK_RATES.length];
 }
