@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import mimetypes
 import os
 from collections import defaultdict
@@ -73,23 +74,132 @@ def upsert_similarity_group(conn, kind: str, signature: str, members: list[tuple
     return group_id
 
 
+def hamming_distance_hex(left: str, right: str) -> int:
+    if not left or not right or len(left) != len(right):
+        return 999
+    try:
+        return (int(left, 16) ^ int(right, 16)).bit_count()
+    except ValueError:
+        return 999
+
+
+class _UnionFind:
+    def __init__(self, items: list[int]) -> None:
+        self.parent = {item: item for item in items}
+
+    def find(self, x: int) -> int:
+        while self.parent[x] != x:
+            self.parent[x] = self.parent[self.parent[x]]
+            x = self.parent[x]
+        return x
+
+    def union(self, a: int, b: int) -> None:
+        ra, rb = self.find(a), self.find(b)
+        if ra != rb:
+            self.parent[rb] = ra
+
+
+def _rank_key(item: dict, strategy: str, transcripts_set: set[int]) -> tuple:
+    if strategy == "size":
+        return (-int(item.get("size_bytes") or 0), str(item.get("relative_path") or ""))
+    pixels = int(item.get("width") or 0) * int(item.get("height") or 0)
+    has_tr = 1 if int(item["id"]) in transcripts_set else 0
+    return (-pixels, -has_tr, -int(item.get("size_bytes") or 0), str(item.get("relative_path") or ""))
+
+
+def _setting_bool(settings: dict, key: str, env_key: str, default: bool) -> bool:
+    raw = settings.get(key)
+    if raw is None or str(raw).strip() == "":
+        raw = os.environ.get(env_key, "true" if default else "false")
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def visual_pairs(rows: list[dict], dim: int, threshold: float):
+    """Yield qualifying pairs without allocating a library-sized square matrix."""
+    try:
+        import numpy as np
+    except ImportError:
+        from .vectors import unpack_vector, cosine_similarity
+
+        valid = []
+        for i, row in enumerate(rows):
+            vec = unpack_vector(row["vector"], dim)
+            norm = math.sqrt(sum(x * x for x in vec))
+            if not math.isfinite(norm) or not norm:
+                continue
+            unit = [x / norm for x in vec]
+            for j, other in valid:
+                if cosine_similarity(unit, other) >= threshold:
+                    yield j, i
+            valid.append((i, unit))
+        return
+    ids = [i for i, row in enumerate(rows) if len(row["vector"]) == 4 * dim]
+    if len(ids) < 2:
+        return
+    matrix = np.frombuffer(b"".join(rows[i]["vector"] for i in ids), dtype=np.float32).reshape(-1, dim)
+    norms = np.linalg.norm(matrix, axis=1)
+    mask = np.isfinite(norms) & (norms > 0)
+    ids = np.asarray(ids)[mask]
+    matrix = matrix[mask] / norms[mask, None]
+    for start in range(0, len(ids), 128):
+        scores = matrix[start:start + 128] @ matrix[start:].T
+        for offset, row in enumerate(scores):
+            first = offset + 1
+            for j in np.flatnonzero(row[first:] >= threshold):
+                yield int(ids[start + offset]), int(ids[start + first + j])
+
+
 def rebuild_similarity_index(root: Path | None = None) -> dict:
+    from .db import get_settings
+
     init_db()
     root = root or output_root()
-    enable_perceptual = os.environ.get("ENABLE_PERCEPTUAL_HASH", "false").lower() in {"1", "true", "yes", "on"}
+    settings = get_settings()
+    enable_perceptual = _setting_bool(settings, "enable_perceptual_hash", "ENABLE_PERCEPTUAL_HASH", True)
     enable_quick_hash = os.environ.get("ENABLE_QUICK_HASH", "false").lower() in {"1", "true", "yes", "on"}
+    keep_strategy = str(
+        settings.get("similarity_keep_strategy") or os.environ.get("SIMILARITY_KEEP_STRATEGY", "quality")
+    ).strip().lower()
+    if keep_strategy not in {"quality", "size"}:
+        keep_strategy = "quality"
+    raw_vis_thr = settings.get("similarity_visual_threshold") or os.environ.get("SIMILARITY_VISUAL_THRESHOLD", "0.96")
+    try:
+        visual_threshold = max(0.85, min(0.995, float(raw_vis_thr)))
+    except ValueError:
+        visual_threshold = 0.96
+
     exact: defaultdict[str, list[dict]] = defaultdict(list)
-    perceptual: defaultdict[str, list[dict]] = defaultdict(list)
+    photo_hashes: list[tuple[dict, str]] = []
     video_fingerprints: defaultdict[str, list[dict]] = defaultdict(list)
     frames_by_media: defaultdict[int, list[str]] = defaultdict(list)
+    clip_rows_by_key: defaultdict[tuple[str, str, int], list[dict]] = defaultdict(list)
+    transcripts_set: set[int] = set()
+
     with connect() as conn:
         rows = [
             dict(row)
             for row in conn.execute(
-                "SELECT id, path, relative_path, media_type, size_bytes, sha256, hash8 FROM media_items WHERE root=? AND missing_since IS NULL AND risk_state='normal'",
+                """
+                SELECT id, path, relative_path, media_type, size_bytes, sha256, hash8, width, height, duration
+                FROM media_items
+                WHERE root=? AND missing_since IS NULL AND risk_state='normal'
+                """,
                 (str(root),),
             ).fetchall()
         ]
+        by_id = {int(r["id"]): r for r in rows}
+        transcripts_set = {
+            int(r["media_id"])
+            for r in conn.execute(
+                """
+                SELECT tr.media_id
+                FROM media_transcripts tr
+                JOIN media_items m ON m.id=tr.media_id
+                WHERE m.root=? AND tr.text != ''
+                """,
+                (str(root),),
+            ).fetchall()
+        }
         if enable_perceptual:
             frame_rows = conn.execute(
                 """
@@ -106,6 +216,24 @@ def rebuild_similarity_index(root: Path | None = None) -> dict:
                 media_id = int(frame_row["media_id"])
                 if len(frames_by_media[media_id]) < 3:
                     frames_by_media[media_id].append(str(frame_row["representative_frame"]))
+        emb_rows = conn.execute(
+            """
+            SELECT e.media_id, e.model, e.dim, e.vector
+            FROM media_embeddings e
+            JOIN media_items m ON m.id=e.media_id
+            WHERE m.root=? AND m.missing_since IS NULL AND m.risk_state='normal' AND e.kind='clip_image'
+            """,
+            (str(root),),
+        ).fetchall()
+        for erow in emb_rows:
+            mid = int(erow["media_id"])
+            media = by_id.get(mid)
+            dim = int(erow["dim"] or 0)
+            if media and dim > 0 and erow["vector"]:
+                clip_rows_by_key[(str(media["media_type"]), str(erow["model"] or ""), dim)].append(
+                    {"id": mid, "vector": erow["vector"], "media": media}
+                )
+
     # Perform disk I/O (SHA256 / dhash) outside any SQLite write lock.
     for row in rows:
         path = Path(row["path"])
@@ -119,7 +247,7 @@ def rebuild_similarity_index(root: Path | None = None) -> dict:
         if enable_perceptual and row["media_type"] == "photo":
             sig = dhash(path)
             if sig:
-                perceptual[sig].append(row)
+                photo_hashes.append((row, sig))
         elif enable_perceptual and row["media_type"] == "video":
             frame_hashes = []
             for frame in frames_by_media.get(int(row["id"]), []):
@@ -128,6 +256,59 @@ def rebuild_similarity_index(root: Path | None = None) -> dict:
                     frame_hashes.append(sig)
             if frame_hashes:
                 video_fingerprints["|".join(frame_hashes)].append(row)
+
+    # At most six bit changes leave at least one of seven disjoint bands intact.
+    perceptual_groups: dict[str, list[dict]] = {}
+    if photo_hashes:
+        uf = _UnionFind([int(r["id"]) for r, _ in photo_hashes])
+        row_map = {int(r["id"]): (r, sig) for r, sig in photo_hashes}
+        buckets: defaultdict[tuple[int, int], list[int]] = defaultdict(list)
+        representatives: dict[int, int] = {}
+        for row, sig in photo_hashes:
+            mid = int(row["id"])
+            value = int(sig, 16)
+            if value in representatives:
+                uf.union(representatives[value], mid)
+                continue
+            candidates = set()
+            for band in range(7):
+                mask = 1023 if band == 6 else 511
+                bucket = buckets[band, (value >> (9 * band)) & mask]
+                candidates.update(bucket)
+                bucket.append(value)
+            for other in candidates:
+                if (value ^ other).bit_count() <= 6:
+                    uf.union(mid, representatives[other])
+            representatives[value] = mid
+        grouped_ids: defaultdict[int, list[dict]] = defaultdict(list)
+        for mid, (r, _sig) in row_map.items():
+            grouped_ids[uf.find(mid)].append(r)
+        for leader, items in grouped_ids.items():
+            if len(items) >= 2:
+                perceptual_groups[row_map[leader][1]] = items
+
+    # Group visually near-duplicate items via cached OpenCLIP image vectors.
+    visual_near_groups: dict[str, list[dict]] = {}
+    for (media_type, model_name, dim), erows in clip_rows_by_key.items():
+        if len(erows) < 2:
+            continue
+        thr = visual_threshold if media_type == "photo" else max(0.88, visual_threshold - 0.02)
+        uf = _UnionFind([e["id"] for e in erows])
+        for i, j in visual_pairs(erows, dim, thr):
+            entry, other = erows[i], erows[j]
+            if media_type == "video":
+                dur_i = entry["media"].get("duration")
+                dur_j = other["media"].get("duration")
+                if dur_i and dur_j and abs(float(dur_i) - float(dur_j)) > 3.0:
+                    continue
+            uf.union(entry["id"], other["id"])
+        comps: defaultdict[int, list[dict]] = defaultdict(list)
+        for entry in erows:
+            comps[uf.find(entry["id"])].append(entry["media"])
+        for leader, items in comps.items():
+            if len(items) >= 2:
+                visual_near_groups[f"{media_type}:{model_name}:{leader}"] = items
+
     with connect() as conn:
         conn.execute(
             "DELETE FROM similarity_members WHERE media_id IN (SELECT id FROM media_items WHERE root=?)",
@@ -140,13 +321,14 @@ def rebuild_similarity_index(root: Path | None = None) -> dict:
         members = 0
         for kind, bucket in [
             ("exact", exact),
-            ("image_phash", perceptual),
+            ("image_phash", perceptual_groups),
             ("video_fingerprint", video_fingerprints),
+            ("visual_near_dup", visual_near_groups),
         ]:
             for signature, items in bucket.items():
                 if len(items) < 2:
                     continue
-                ranked = sorted(items, key=lambda item: (-int(item.get("size_bytes") or 0), item["relative_path"]))
+                ranked = sorted(items, key=lambda item: _rank_key(item, keep_strategy, transcripts_set))
                 payload = []
                 for index, item in enumerate(ranked):
                     payload.append(

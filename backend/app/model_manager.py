@@ -193,6 +193,30 @@ MODEL_REGISTRY = {
         "pretrained": "laion2b_s32b_b79k",
         "recommended": False,
     },
+    "openclip-xlm-roberta-b32": {
+        "name": "OpenCLIP XLM-RoBERTa ViT-B-32",
+        "category": "vision",
+        "kind": "runtime-cache",
+        "description": "Multilingual OpenCLIP for native Chinese/English open-vocabulary visual search without translation.",
+        "description_zh": "多语言 OpenCLIP（轻快），原生支持任意中文描述搜画面，无需词典翻译。",
+        "path": "torch",
+        "command": "openclip",
+        "model": "xlm-roberta-base-ViT-B-32",
+        "pretrained": "laion5b_s13b_b90k",
+        "recommended": False,
+    },
+    "openclip-xlm-roberta-h14": {
+        "name": "OpenCLIP XLM-RoBERTa ViT-H-14",
+        "category": "vision",
+        "kind": "runtime-cache",
+        "description": "High-accuracy multilingual OpenCLIP for native Chinese/English open-vocabulary visual search.",
+        "description_zh": "多语言 OpenCLIP（高精度），原生支持任意中文自然语言搜画面，效果最佳但体积较大。",
+        "path": "torch",
+        "command": "openclip",
+        "model": "xlm-roberta-large-ViT-H-14",
+        "pretrained": "frozen_laion5b_s13b_b90k",
+        "recommended": False,
+    },
     "insightface-buffalo-l": {
         "name": "InsightFace buffalo_l",
         "category": "face",
@@ -448,10 +472,16 @@ def _runtime_cache_size(spec: dict) -> tuple[int, str]:
             ("ViT-L-14", "laion2b_s32b_b82k"): "huggingface/hub/models--laion--CLIP-ViT-L-14-laion2B-s32B-b82K",
             ("ViT-H-14", "laion2b_s32b_b79k"): "huggingface/hub/models--laion--CLIP-ViT-H-14-laion2B-s32B-b79K",
         }
+        known_dirs.update({
+            ("xlm-roberta-base-ViT-B-32", "laion5b_s13b_b90k"):
+                "huggingface/hub/models--laion--CLIP-ViT-B-32-xlm-roberta-base-laion5B-s13B-b90k",
+            ("xlm-roberta-large-ViT-H-14", "frozen_laion5b_s13b_b90k"):
+                "huggingface/hub/models--laion--CLIP-ViT-H-14-frozen-xlm-roberta-large-laion5B-s13B-b90k",
+        })
         cache_dir = known_dirs.get((spec.get("model"), spec.get("pretrained")))
         if cache_dir:
             size = _dir_size(root / cache_dir)
-            if size:
+            if size or spec.get("model", "").startswith("xlm-roberta"):
                 return size, "OpenCLIP Hugging Face cache"
         paths = [
             root / "torch",
@@ -870,6 +900,7 @@ def _run_cache_command(model_id: str, spec: dict) -> dict:
         code = (
             "import open_clip\n"
             f"print('downloading {spec['model']} {spec['pretrained']}', flush=True)\n"
+            f"open_clip.get_tokenizer({spec['model']!r})\n"
             f"open_clip.create_model_and_transforms({spec['model']!r}, pretrained={spec['pretrained']!r}, device='cpu')\n"
             "print('ok', flush=True)\n"
         )

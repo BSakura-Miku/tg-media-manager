@@ -93,7 +93,7 @@ html, body {
   min-width: 320px;
   background: var(--bg);
   color: var(--text);
-  overflow-x: hidden;
+  overflow-x: clip;
 }
 
 h1, h2, h3, h4, p { margin: 0; }

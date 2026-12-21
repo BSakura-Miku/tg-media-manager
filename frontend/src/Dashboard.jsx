@@ -1,6 +1,6 @@
 import { useMediaSelection } from './useMediaSelection.js';
 import { estimatedMediaTotal, prettyNumber, Stat, Empty, MediaThumbImage, prettyBytes } from './shared.jsx';
-import { FolderOpen, Tags, Users, ScanFace, CheckCircle2, Film, ImageIcon, HardDrive, Search, Archive, Play, Camera, Mic } from 'lucide-react';
+import { FolderOpen, Tags, Users, ScanFace, CheckCircle2, Film, ImageIcon, HardDrive, Search, Archive, Play, Camera, Mic, Sparkles } from 'lucide-react';
 import React from 'react';
 import { MediaViewer } from './MediaViewer.jsx';
 import { stepMediaIndex } from './appLogic.js';
@@ -81,7 +81,7 @@ export function DashboardTagGraph({ graph, keywords, loadMedia, setActive, t }) 
         })}
       </div>
       <div className="graphLegend">
-        {(keywords || []).slice(0, 5).map((item, index) => <span key={item.name}><i className={colors[index % colors.length]} />{item.name}</span>)}
+        {satellites.slice(0, 5).map((node, index) => <span key={node.tag}><i className={colors[index % colors.length]} />{node.tag}</span>)}
       </div>
     </section>
   );
@@ -231,6 +231,8 @@ export function WorkbenchPanel({ summary, leftovers, vision, start, setActive, b
 export function WorkflowPanel({ t, start, busy }) {
   const workflows = [
     ['workflow-full-library', t.commandNames?.['workflow-full-library'] || 'Full Library', t.commandHelp?.['workflow-full-library'] || '', Play],
+    ['workflow-ingest-ai', t.commandNames?.['workflow-ingest-ai'] || 'Auto AI Ingest', t.commandHelp?.['workflow-ingest-ai'] || '', Sparkles],
+    ['retag-vision-multilabel', t.commandNames?.['retag-vision-multilabel'] || 'Multi-label Retag', t.commandHelp?.['retag-vision-multilabel'] || '', Tags],
     ['workflow-new-downloads', t.newDownloadsWorkflow, t.newDownloadsHint, Search],
     ['workflow-review-cleanup', t.reviewCleanupWorkflow, t.reviewCleanupHint, Archive],
     ['workflow-face-balanced', t.faceWorkflow, t.faceWorkflowHint, Users],
@@ -255,9 +257,9 @@ export function WorkflowPanel({ t, start, busy }) {
 
 export function CommandGuide({ t }) {
   const groups = [
-    [t.commonCommands, ['workflow-full-library', 'workflow-new-downloads', 'workflow-review-cleanup', 'scan', 'apply']],
-    [t.faceCommands, ['workflow-face-balanced', 'extract-frames-retry-failed', 'face-scan-sample', 'face-cluster-balanced', 'face-cluster-report', 'apply-face-groups-dry-run', 'apply-face-groups']],
-    [t.visionCommands, ['workflow-vision-plan', 'vision-scan-sample', 'vision-scan-strong', 'index-vision', 'train-vision-calibrator', 'apply-vision-labels-dry-run', 'apply-vision-labels']],
+    [t.commonCommands, ['workflow-full-library', 'workflow-ingest-ai', 'workflow-new-downloads', 'workflow-review-cleanup', 'scan', 'apply']],
+    [t.faceCommands, ['workflow-face-balanced', 'match-face-authors', 'extract-frames-retry-failed', 'face-scan-sample', 'face-cluster-balanced', 'face-cluster-report', 'apply-face-groups-dry-run', 'apply-face-groups']],
+    [t.visionCommands, ['workflow-vision-plan', 'retag-vision-multilabel', 'vlm-tag-sample', 'vision-scan-sample', 'vision-scan-strong', 'index-vision', 'train-vision-calibrator', 'apply-vision-labels-dry-run', 'apply-vision-labels']],
     [t.transcriptCommands, ['workflow-transcribe-sample', 'transcribe-sample', 'transcribe']],
     [t.maintenanceCommands, ['refresh-state', 'dedupe-organized-dry-run', 'dedupe-organized', 'clean-empty-dirs']],
   ];

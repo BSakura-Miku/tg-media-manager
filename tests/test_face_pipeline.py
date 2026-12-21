@@ -449,6 +449,29 @@ class FaceClusteringTests(unittest.TestCase):
             tg_media_library.face_embedding_space_fingerprint("insightface", "antelopev2", 512),
         )
 
+    def test_ingest_cluster_keeps_named_id_when_order_changes(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            manifests = root / "_MANIFESTS"
+            manifests.mkdir()
+            config = tg_media_library.Config(root=root)
+            def face(name, vec):
+                return face_index_row(media=name, frame=name+".jpg", face_index=0,
+                                      bbox=[0, 0, 100, 100], embedding=vec)
+            known = face("old.mp4", [1., 0.])
+            fresh = face("new.mp4", [0., 1.])
+            write_csv(manifests / "face_index.csv", FACE_INDEX_FIELDS, [known])
+            tg_media_library.face_cluster(config, threshold=0.8)
+            named = "FaceGroup_000001"
+            write_csv(manifests / "face_aliases.csv", ["face_group", "actor_name"],
+                      [{"face_group": named, "actor_name": "Tester"}])
+            write_csv(manifests / "face_index.csv", FACE_INDEX_FIELDS, [fresh, known])
+            tg_media_library.face_cluster(config, threshold=0.8, preserve_names=True)
+            rows = list(tg_media_library.dict_rows_from_csv(manifests / "face_groups.csv"))
+            by_media = {row["media_path"]: row["face_group"] for row in rows}
+            self.assertEqual(by_media["old.mp4"], named)
+            self.assertNotEqual(by_media["new.mp4"], named)
+
     def test_cluster_deduplicates_faces_and_separates_embedding_spaces(self) -> None:
         with tempfile.TemporaryDirectory() as tempdir:
             root = Path(tempdir)

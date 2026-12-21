@@ -194,7 +194,7 @@ export function LibraryPanel({ results, mediaResults, mediaFilters, similarityRe
   return (
     <>
       <section className="panel" ref={pageTopRef}>
-        <div className="panelHead"><h2>{t.virtualLibrary}</h2><div className="panelActions"><MediaZoomControl value={mediaZoom} setValue={setMediaZoom} t={t} /><button className="panelButton" onClick={() => start('index-metadata')}><Database size={16} />{t.rebuildIndex}</button></div><span>{mediaResults.total || 0}</span></div>
+        <div className="panelHead"><h2>{t.virtualLibrary}</h2><div className="panelActions"><MediaZoomControl value={mediaZoom} setValue={setMediaZoom} t={t} /><button className="panelButton" onClick={() => start('index-metadata')}><Database size={16} />{t.rebuildIndex}</button></div><span>{prettyNumber(mediaResults.total || 0)}</span></div>
         {Number(mediaResults.total || 0) === 0 && <div className="hintBox"><span>{t.noIndexHint}</span></div>}
         <form className="mediaSearchBar" onSubmit={runMediaSearch}>
           <select value={mediaType} onChange={event => {
@@ -218,7 +218,7 @@ export function LibraryPanel({ results, mediaResults, mediaFilters, similarityRe
         <MediaGrid items={items} loadMedia={loadMedia} onDeleted={onDeleted} onPatched={onPatched} mediaZoom={mediaZoom} t={t} />
         <PaginationControls offset={Number(mediaResults.offset ?? pageOffset)} total={mediaResults.total || 0} pageSize={MEDIA_PAGE_SIZE} busy={loadingSearch} onPage={loadPage} t={t} />
       </section>
-      <SimilarityPanel groups={similarityResults.groups || []} start={start} refresh={loadSimilarity} t={t} />
+      <SimilarityPanel groups={similarityResults.groups || []} start={start} refresh={loadSimilarity} onDeleted={onDeleted} t={t} />
       <section className="panel">
         <div className="panelHead"><h2>{t.library}</h2><span>{t.libraryQuickSearch}</span></div>
         <div className="hintBox"><span>{t.libraryHelp}</span></div>
@@ -236,20 +236,48 @@ export function LibraryPanel({ results, mediaResults, mediaFilters, similarityRe
   );
 }
 
-export function SimilarityPanel({ groups, start, refresh, t }) {
+export function SimilarityPanel({ groups, start, refresh, onDeleted, t }) {
   const {
     selected: viewerItem, detail: viewerDetail, detailLoading: viewerLoading,
     detailError: viewerError, selectionKey, open: openMember, reloadSelected, close,
   } = useMediaSelection();
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
+  async function moveCandidates(items, groupId) {
+    if (deleting) return;
+    setDeleting(true);
+    setDeleteError('');
+    let moved = 0;
+    try {
+      const suffix = groupId ? '?exact_group=' + groupId : '';
+      for (const item of items) {
+        await api('/api/media/' + item.id + suffix, { method: 'DELETE' });
+        moved += 1;
+        onDeleted?.(item.id);
+      }
+    } catch (exc) {
+      setDeleteError(moved + '/' + items.length + ' · ' + exc.message);
+    } finally {
+      try { await refresh?.(); } catch (exc) { setDeleteError(exc.message); }
+      setDeleting(false);
+    }
+  }
   async function deleteCandidate(item) {
     if (!item?.id || !window.confirm((t.deleteMediaConfirm || 'Move this file to recycle bin?') + `\n${item.filename || item.id}`)) return;
-    await api(`/api/media/${item.id}`, { method: 'DELETE' });
-    refresh?.();
+    await moveCandidates([item]);
+  }
+  async function deleteGroupCandidates(group) {
+    if (group.kind !== 'exact' || !group.id || !group.items?.some(item => item.role === 'keep')) return;
+    const candidates = (group.items || []).filter(item => item.role === 'candidate' && item.id);
+    if (!candidates.length) return;
+    if (!window.confirm(`${t.cleanCandidatesConfirm || 'Move all candidate copies in this group to recycle bin?'}\n(${candidates.length})`)) return;
+    await moveCandidates(candidates, group.id);
   }
   return (
     <section className="panel">
       <div className="panelHead"><h2>{t.similarityGroups}</h2><div className="panelActions"><button className="panelButton" onClick={() => start('index-similarity')}><Archive size={16} />{t.rebuildSimilarity}</button><button className="panelButton" onClick={refresh}><RefreshCw size={16} />{t.refreshState || t.ready}</button></div><span>{groups.length}</span></div>
-      {!groups.length ? <Empty label={t.noRows} /> : <div className="similarityGrid">{groups.map(group => <SimilarityCard group={group} key={group.id} onInspect={openMember} onDeleteCandidate={deleteCandidate} t={t} />)}</div>}
+      {deleteError && <p role="alert">{deleteError}</p>}
+      {!groups.length ? <Empty label={t.noRows} /> : <div className="similarityGrid">{groups.map(group => <SimilarityCard group={group} key={group.id} onInspect={openMember} onDeleteCandidate={deleting ? null : deleteCandidate} onDeleteGroupCandidates={deleting ? null : deleteGroupCandidates} t={t} />)}</div>}
       {viewerItem && (
         <MediaViewer
           key={selectionKey}
@@ -268,10 +296,21 @@ export function SimilarityPanel({ groups, start, refresh, t }) {
   );
 }
 
-export function SimilarityCard({ group, onInspect, onDeleteCandidate, t }) {
+export function SimilarityCard({ group, onInspect, onDeleteCandidate, onDeleteGroupCandidates, t }) {
+  const candidateCount = (group.items || []).filter(item => item.role === 'candidate' && item.id).length;
   return (
     <article className="similarityCard">
-      <div className="similarityHead"><strong>{group.kind}</strong><span>{group.members}</span></div>
+      <div className="similarityHead">
+        <strong>{group.kind}</strong>
+        <div className="panelActions">
+          <span>{group.members}</span>
+          {group.kind === 'exact' && group.items?.some(item => item.role === 'keep') && candidateCount > 0 && onDeleteGroupCandidates && (
+            <button type="button" className="panelButton dangerButton" onClick={() => onDeleteGroupCandidates(group)}>
+              {t?.cleanCandidates || 'Clean low-quality copies'} ({candidateCount})
+            </button>
+          )}
+        </div>
+      </div>
       <div className="similarityItems">
         {(group.items || []).slice(0, 4).map(item => (
           <div className="similarityItem" key={item.id}>

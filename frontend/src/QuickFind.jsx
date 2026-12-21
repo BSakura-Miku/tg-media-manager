@@ -178,12 +178,11 @@ export function QuickFindPanel({ mediaResults, mediaFilters, savedSearches, save
   return (
     <section className="galleryHeroPanel quickFindPanel smartSearchPanel" ref={pageTopRef}>
       <div className="panelHead smartHero">
-        <div><h2>{t.quickFindTitle}</h2><p>{t.quickFindHint}</p></div>
         <MediaZoomControl value={mediaZoom} setValue={setMediaZoom} t={t} />
       </div>
       <form className="quickFindForm smartSearchForm" onSubmit={run}>
         <input className="quickFindInput" value={filters.q} onChange={event => applySemanticPreset(event.target.value)} placeholder={t.mediaSearch} autoComplete="off" />
-        <button type="submit" disabled={loading}><Search size={16} />{loading ? t.loadingMore : t.searchNow}</button>
+        <button type="submit" disabled={loading}><Search size={16} />{loading ? (t.searching || t.loadingMore) : t.searchNow}</button>
       </form>
       <div className="smartSearchMeta">
         <label className="inlineCheck"><input type="checkbox" checked={!!filters.semantic} onChange={event => update('semantic', event.target.checked ? 'true' : '')} />{t.semanticMode}</label>

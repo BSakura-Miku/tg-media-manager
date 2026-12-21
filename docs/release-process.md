@@ -88,7 +88,9 @@ fixture data after login.
 
 Before NAS deployment, prove both paths in staging:
 
-- The previous image can start against a copy of the migrated database.
+- For compatible schemas, verify that the previous image starts on a copy
+  of the upgraded database. For incompatible schemas, verify that it rejects
+  the new schema and starts after restoring the matching pre-upgrade backup.
 - The release candidate can start after restoring the verified pre-upgrade
   backup.
 

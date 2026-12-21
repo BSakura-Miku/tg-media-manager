@@ -4,4 +4,9 @@
 torch==2.3.1+cpu
 torchaudio==2.3.1+cpu
 torchvision==0.18.1+cpu
-open-clip-torch>=2.24
+open-clip-torch==3.3.0
+# XLM-R text encoder and tokenizer for multilingual OpenCLIP.
+transformers==4.57.6
+sentencepiece==0.2.1
+huggingface-hub==0.36.2
+tokenizers==0.22.2

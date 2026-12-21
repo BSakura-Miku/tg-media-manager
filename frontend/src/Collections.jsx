@@ -146,14 +146,16 @@ export function AuthorTableRow({ author, openAuthor, renameAuthor, excludeAuthor
   );
 }
 
-export function FaceGroupsPanel({ faces, suggestions, nameFace, mergeFace, mergeNamedFaces, onDeleted, onPatched, mediaZoom, t }) {
+export function FaceGroupsPanel({ faces, suggestions, authorSuggestions = [], start, busy, nameFace, mergeFace, mergeNamedFaces, onDeleted, onPatched, mediaZoom, t }) {
   const [selected, setSelected] = useState(null);
   const [media, setMedia] = useState({ items: [], total: 0 });
   const [collectionLoading, setCollectionLoading] = useState(false);
   const [collectionError, setCollectionError] = useState('');
   const [suggestionLimit, setSuggestionLimit] = useState(12);
+  const [authorSuggestionLimit, setAuthorSuggestionLimit] = useState(12);
   const [faceLimit, setFaceLimit] = useState(60);
   const visibleSuggestions = suggestions.slice(0, suggestionLimit);
+  const visibleAuthorSuggestions = authorSuggestions.slice(0, authorSuggestionLimit);
   const visibleFaces = faces.slice(0, faceLimit);
   async function openFace(face) {
     setSelected(face);
@@ -171,6 +173,43 @@ export function FaceGroupsPanel({ faces, suggestions, nameFace, mergeFace, merge
   }
   return (
     <>
+      <section className="panel">
+        <div className="panelHead">
+          <h2>{t.faceAuthorSuggestions || 'Author Face Suggestions'}</h2>
+          <div className="panelActions">
+            {start && <button className="panelButton" disabled={busy} onClick={() => start('match-face-authors')}><RefreshCw size={15} />{t.matchFaceAuthorsNow || 'Match Authors'}</button>}
+            <span>{t.shown} {visibleAuthorSuggestions.length} / {authorSuggestions.length}</span>
+          </div>
+        </div>
+        <div className="hintBox"><span>{t.faceAuthorSuggestionsHelp || 'Matches unnamed face groups against existing author prototypes in the same embedding space.'}</span></div>
+        {!authorSuggestions.length ? <Empty label={t.noRows} /> : (
+          <>
+            <div className="mergeGrid">
+              {visibleAuthorSuggestions.map((item, idx) => (
+                <article className="mergeCard" key={`${item.face_group || idx}-${item.suggested_author || ''}`}>
+                  <div className="mergeThumbs">
+                    <div>
+                      <img src={`/api/face-groups/${encodeURIComponent(item.face_group || '')}/thumbnail`} alt={item.face_group || ''} loading="lazy" onError={event => { event.currentTarget.style.display = 'none'; }} />
+                      <span>{item.face_group}</span>
+                    </div>
+                  </div>
+                  <div className="mergeMeta">
+                    <div className="mergeScore">
+                      <strong>{item.suggested_author}</strong>
+                      <span>{t.authorMatchScore || 'Similarity'}: {item.score !== undefined ? Number(item.score).toFixed(3) : '-'}</span>
+                    </div>
+                    <button type="button" onClick={() => nameFace(item.face_group, item.suggested_author)}>
+                      <strong>{t.confirmAuthorMatch || 'Confirm'}</strong>
+                      <small>{item.face_group} → {item.suggested_author}</small>
+                    </button>
+                  </div>
+                </article>
+              ))}
+            </div>
+            {visibleAuthorSuggestions.length < authorSuggestions.length && <button type="button" className="reviewLoadMore" onClick={() => setAuthorSuggestionLimit(current => current + 12)}>{t.showMoreSuggestions}<span>{authorSuggestions.length - visibleAuthorSuggestions.length}</span></button>}
+          </>
+        )}
+      </section>
       <section className="panel">
         <div className="panelHead"><h2>{t.faceMergeSuggestions}</h2><span>{t.shown} {visibleSuggestions.length} / {suggestions.length}</span></div>
         <div className="hintBox"><span>{t.faceMergeHelp}</span></div>

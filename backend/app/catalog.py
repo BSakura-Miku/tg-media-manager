@@ -136,7 +136,7 @@ def set_manual_author(media_id: int, author: str) -> dict:
     return {"ok": True, "media_id": media_id, "author": author}
 
 
-def soft_delete_media(media_id: int) -> dict:
+def soft_delete_media(media_id: int, *, exact_group: int | None = None) -> dict:
     init_db()
     root = output_root().resolve()
     with connect() as conn:
@@ -169,7 +169,26 @@ def soft_delete_media(media_id: int) -> dict:
         target = target_dir / f"{source.stem}_{media_id}_{uuid4().hex[:8]}{source.suffix}"
     batch = uuid4().hex
     with operations.writer(root):
-        operations.move(root, source, target, batch=batch, kind="delete", media_id=media_id)
+        expected = None
+        if exact_group is not None:
+            with connect() as conn:
+                keeper = conn.execute(
+                    """SELECT k.path, g.signature FROM similarity_groups g
+                       JOIN similarity_members a ON a.group_id=g.id AND a.role='candidate'
+                       JOIN similarity_members b ON b.group_id=g.id AND b.role='keep'
+                       JOIN media_items k ON k.id=b.media_id
+                       WHERE g.id=? AND g.kind='exact' AND a.media_id=? AND k.root=?
+                       AND k.risk_state='normal' AND k.missing_since IS NULL""",
+                    (exact_group, media_id, str(output_root())),
+                ).fetchone()
+            if keeper is None:
+                raise RuntimeError("Duplicate group changed. Refresh before cleaning.")
+            keep_path = operations.checked(root, Path(keeper["path"]))
+            expected = keeper["signature"].rsplit(":", 1)[-1]
+            if (not keep_path.is_file() or keep_path.samefile(source) or
+                    len(expected) != 64 or operations.digest(keep_path) != expected):
+                raise RuntimeError("The original is missing or changed. Rebuild the duplicate index.")
+        operations.move(root, source, target, batch=batch, kind="delete", media_id=media_id, expected=expected)
     return {"ok": True, "media_id": media_id, "path": str(target.relative_to(root)), "batch": batch}
 
 
@@ -279,10 +298,11 @@ def media_query(
         params.extend([f"%{resolution}%", f"%{resolution}%"])
     if q:
         clauses.append(
-            "(m.filename LIKE ? OR m.original_name LIKE ? OR m.author LIKE ? OR m.person LIKE ? OR m.scene LIKE ? OR m.platform LIKE ? OR m.quality LIKE ? OR EXISTS (SELECT 1 FROM media_tags t WHERE t.media_id=m.id AND t.state!='rejected' AND t.tag LIKE ?) OR EXISTS (SELECT 1 FROM media_transcripts tr WHERE tr.media_id=m.id AND tr.text LIKE ?))"
+            "(m.filename LIKE ? OR m.original_name LIKE ? OR m.author LIKE ? OR m.person LIKE ? OR m.scene LIKE ? OR m.platform LIKE ? OR m.quality LIKE ? OR EXISTS (SELECT 1 FROM media_tags t WHERE t.media_id=m.id AND t.state!='rejected' AND t.tag LIKE ?) OR EXISTS (SELECT 1 FROM media_transcripts tr WHERE tr.media_id=m.id AND tr.text LIKE ?) "
+            "OR (SELECT detail FROM media_operations WHERE media_id=m.id AND operation='vlm_caption' ORDER BY id DESC LIMIT 1) LIKE ?)"
         )
         like = f"%{q}%"
-        params.extend([like, like, like, like, like, like, like, like, like])
+        params.extend([like] * 10)
     if randomize:
         seed = abs(int(random_seed or 0)) % 2147483647
         if seed == 0:

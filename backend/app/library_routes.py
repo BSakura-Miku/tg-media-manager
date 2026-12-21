@@ -90,9 +90,9 @@ def api_restore_media(media_id: int):
 
 
 @router.delete("/api/media/{media_id}")
-def api_media_delete(media_id: int) -> dict:
+def api_media_delete(media_id: int, exact_group: int | None = None) -> dict:
     try:
-        return soft_delete_media(media_id)
+        return soft_delete_media(media_id, exact_group=exact_group)
     except KeyError:
         raise HTTPException(status_code=404, detail="Media not found")
     except FileNotFoundError as exc:

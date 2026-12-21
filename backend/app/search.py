@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Callable
 
 from .catalog import apply_media_exclusions, media_query
-from .db import connect, init_db
+from .db import connect, get_settings, init_db
 from .similarity import dhash
 from .subtitle_index import chunk_transcript_segments as chunk_transcript_segments, replace_chunks
 from .sources import category_for_tag, output_root
@@ -20,9 +20,9 @@ from .vectors import (
     hashed_text_vector,
     pack_vector,
     semantic_tokens,
-    unpack_vector,
 )
 from .vision import import_clip_embeddings
+from .vision_taxonomy import is_multilingual_openclip_model, translate_visual_query_to_english
 
 NL_NORMALIZE_REPLACEMENTS = {
     "漏出": "露出",
@@ -271,6 +271,20 @@ SEARCH_TAG_EXPANSIONS = {
     "低语耳语": ("低语耳语", "低语", "耳语", "小声", "轻声"),
     "甜妹音": ("甜妹音", "甜美声线", "软萌声线", "可爱声线"),
     "成熟声线": ("成熟声线", "御姐声线", "姐姐音", "低沉声线"),
+    "堆堆袜": ("堆堆袜", "泡泡袜", "宽松长袜", "褶皱袜", "leg warmers", "slouch socks"),
+    "白色穿搭": ("白色穿搭", "白色衣服", "白衣", "白裙", "白色", "white outfit"),
+    "黑色穿搭": ("黑色穿搭", "黑色衣服", "黑衣", "黑裙", "黑色", "black outfit"),
+    "粉色穿搭": ("粉色穿搭", "粉衣", "粉裙", "粉色", "pink outfit"),
+    "白丝": ("白丝", "白色丝袜", "白色连裤袜", "white stockings"),
+    "黑丝": ("黑丝", "黑色丝袜", "黑色连裤袜", "black stockings"),
+    "过膝袜": ("过膝袜", "大腿袜", "长筒袜", "thigh high socks"),
+    "双马尾": ("双马尾", "扎双马尾", "twintails"),
+    "眼镜": ("眼镜", "戴眼镜", "glasses"),
+    "女仆装": ("女仆装", "女仆", "maid"),
+    "连衣裙": ("连衣裙", "短裙", "长裙", "dress"),
+    "百褶裙": ("百褶裙", "格子裙", "pleated skirt"),
+    "镜前自拍": ("镜前自拍", "对镜自拍", "镜子自拍", "mirror selfie"),
+    "全身穿搭": ("全身穿搭", "全身", "全身照", "ootd", "full body"),
 }
 
 
@@ -594,7 +608,9 @@ def parse_natural_search(query: str) -> dict:
 
 def semantic_match_reasons(data: dict, query: str, score: float, kind: str) -> list[str]:
     reasons = []
-    if score:
+    if kind == "clip_image":
+        reasons.append(f"画面语义 {score:.2f}")
+    elif score:
         reasons.append(f"{kind} {score:.2f}")
     tags = str(data.get("tags") or "")
     for token in semantic_tokens(query)[:8]:
@@ -611,7 +627,7 @@ def semantic_match_reasons(data: dict, query: str, score: float, kind: str) -> l
     return reasons[:4]
 
 
-def media_semantic_text(row: dict, tags: list[str], transcript: str = "") -> str:
+def media_semantic_text(row: dict, tags: list[str], transcript: str = "", caption: str = "") -> str:
     parts = [
         row.get("filename") or "",
         row.get("original_name") or "",
@@ -623,6 +639,7 @@ def media_semantic_text(row: dict, tags: list[str], transcript: str = "") -> str
         row.get("quality") or "",
         row.get("resolution") or "",
         " ".join(tags),
+        caption or "",
         transcript or "",
     ]
     return " ".join(part for part in parts if part)
@@ -754,8 +771,9 @@ def bge_text_vector(text: str) -> list[float]:
 
 def _load_openclip_text_backend() -> dict | None:
     global _OPENCLIP_TEXT_BACKEND, _OPENCLIP_TEXT_BACKEND_KEY
-    model_name = os.environ.get("OPENCLIP_MODEL", "ViT-L-14")
-    pretrained = os.environ.get("OPENCLIP_PRETRAINED", "laion2b_s32b_b82k")
+    settings = get_settings()
+    model_name = settings.get("openclip_model") or os.environ.get("OPENCLIP_MODEL", "ViT-L-14")
+    pretrained = settings.get("openclip_pretrained") or os.environ.get("OPENCLIP_PRETRAINED", "laion2b_s32b_b82k")
     device = os.environ.get("OPENCLIP_TEXT_DEVICE", "cpu")
     key = (model_name, pretrained, device)
     if _OPENCLIP_TEXT_BACKEND is not None and _OPENCLIP_TEXT_BACKEND_KEY == key:
@@ -783,17 +801,43 @@ def _load_openclip_text_backend() -> dict | None:
             return None
 
 
+def openclip_text_vectors_batch(texts: list[str], expected_model: str = "") -> list[list[float]]:
+    backend = _load_openclip_text_backend()
+    if backend is None or not texts or (expected_model and expected_model != backend["model"]):
+        return []
+    try:
+        torch = backend["torch"]
+        tokens = backend["tokenizer"](texts).to(backend["device"])
+        with torch.no_grad():
+            features = backend["model_instance"].encode_text(tokens)
+            features /= features.norm(dim=-1, keepdim=True)
+        return [[float(v) for v in row] for row in features.detach().cpu().tolist()]
+    except Exception:
+        return []
+
+
 def openclip_text_vector(text: str) -> tuple[list[float], str]:
     backend = _load_openclip_text_backend()
     if backend is None or not text.strip():
         return [], ""
     try:
+        model_label = str(backend["model"])
+        if is_multilingual_openclip_model(model_label):
+            prompt_text = text.strip()
+        else:
+            llm_prompt = ""
+            if re.search(r"[\u3040-\u30ff\u3400-\u9fff]", text):
+                from .vlm import translate_visual_query_with_llm
+
+                if get_settings().get("vlm_translate_queries") == "true":
+                    llm_prompt = translate_visual_query_with_llm(text)
+            prompt_text = llm_prompt or translate_visual_query_to_english(text) or text
         torch = backend["torch"]
-        tokens = backend["tokenizer"]([text]).to(backend["device"])
+        tokens = backend["tokenizer"]([prompt_text]).to(backend["device"])
         with torch.no_grad():
             features = backend["model_instance"].encode_text(tokens)
             features /= features.norm(dim=-1, keepdim=True)
-        return [float(value) for value in features[0].detach().cpu().tolist()], str(backend["model"])
+        return [float(value) for value in features[0].detach().cpu().tolist()], model_label
     except Exception:
         return [], ""
 
@@ -906,7 +950,7 @@ def rebuild_semantic_index(
     clip_import = {"imported": 0, "skipped": 0}
     if mode in {"all", "vision"}:
         clip_import = import_clip_embeddings(
-            root, progress=progress, cancel_check=cancel_check, limit=limit, only_missing=True
+            root, progress=progress, cancel_check=cancel_check, limit=limit, only_missing=mode != "vision"
         )
         if clip_import.get("cancelled"):
             return {
@@ -928,6 +972,13 @@ def rebuild_semantic_index(
                 (str(root),),
             ).fetchall()
         ]
+        vlm_captions: dict[int, str] = {}
+        for cap_row in conn.execute(
+            "SELECT media_id, detail FROM media_operations WHERE operation='vlm_caption' AND media_id IS NOT NULL ORDER BY id ASC"
+        ).fetchall():
+            detail = str(cap_row["detail"] or "").strip()
+            if detail:
+                vlm_captions[int(cap_row["media_id"])] = detail
         if limit:
             rows = rows[:limit]
         total = len(rows)
@@ -949,7 +1000,7 @@ def rebuild_semantic_index(
                 ).fetchone()
                 transcript = str(transcript_row["text"] or "") if transcript_row else ""
                 segments_json = str(transcript_row["segments_json"] or "[]") if transcript_row else "[]"
-                text = media_semantic_text(row, tags, transcript)
+                text = media_semantic_text(row, tags, transcript, caption=vlm_captions.get(int(row["id"]), ""))
                 if text.strip():
                     stored_text = text[:4000]
                     existing = conn.execute(
@@ -1186,7 +1237,7 @@ def semantic_media_search(
             params,
         )
         scores: dict[int, tuple[float, dict, list[str]]] = {}
-        weights = {"bge_text": 1.15, "text": 1.0, "subtitle": 0.9, "tag": 1.05, "clip_image": 1.1}
+        weights = {"bge_text": 1.15, "text": 1.0, "subtitle": 0.9, "tag": 1.05, "clip_image": 1.25}
         preferred_tags = [str(item).strip() for item in ((intent or {}).get("prefer") or []) if str(item).strip()]
         must_tags = [str(item).strip() for item in ((intent or {}).get("must") or []) if str(item).strip()]
         while True:

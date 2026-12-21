@@ -49,6 +49,27 @@ ALLOWED_COMMANDS = {
         ["apply-face-groups"],
     ],
     "workflow-vision-plan": [["extract-frames"], ["vision-scan"], ["__vision_index__"], ["apply-vision-labels"]],
+    "workflow-ingest-ai": [
+        ["scan"],
+        ["analyze-filenames"],
+        ["classify-keywords"],
+        ["apply"],
+        ["refresh-state"],
+        ["__metadata_index__"],
+        ["__metadata_backfill__"],
+        ["__thumbnail_repair__"],
+        ["extract-frames"],
+        ["face-scan"],
+        ["face-cluster", "--threshold", "0.80", "--preserve-names"],
+        ["face-cluster-report"],
+        ["__face_author_match__"],
+        ["vision-scan"],
+        ["__vision_index__"],
+        ["__vision_multitag__"],
+        ["__transcribe__"],
+        ["__similarity_index__"],
+        ["__semantic_index__"],
+    ],
     "workflow-full-library": [
         ["scan"],
         ["analyze-filenames"],
@@ -77,6 +98,8 @@ ALLOWED_COMMANDS = {
     "workflow-transcribe-sample": [["__metadata_index__"], ["__transcribe_sample__"]],
     "model-pull-openclip-vit-l": [["__model_pull__", "openclip-vit-l"]],
     "model-pull-openclip-vit-h": [["__model_pull__", "openclip-vit-h"]],
+    "model-pull-openclip-xlm-roberta-b32": [["__model_pull__", "openclip-xlm-roberta-b32"]],
+    "model-pull-openclip-xlm-roberta-h14": [["__model_pull__", "openclip-xlm-roberta-h14"]],
     "model-pull-insightface-buffalo-l": [["__model_pull__", "insightface-buffalo-l"]],
     "model-pull-faster-whisper-small": [["__model_pull__", "faster-whisper-small"]],
     "model-pull-faster-whisper-medium": [["__model_pull__", "faster-whisper-medium"]],
@@ -118,6 +141,10 @@ ALLOWED_COMMANDS = {
     "vision-scan": ["vision-scan"],
     "vision-scan-strong": ["vision-scan"],
     "index-vision": ["__vision_index__"],
+    "retag-vision-multilabel": ["__vision_multitag__"],
+    "match-face-authors": ["__face_author_match__"],
+    "vlm-tag-sample": ["__vlm_tag_sample__"],
+    "vlm-tag-batch": ["__vlm_tag_batch__"],
     "train-vision-calibrator": ["__vision_calibrator_train__"],
     "face-cluster": ["face-cluster", "--threshold", "0.75"],
     "face-cluster-balanced": ["face-cluster", "--threshold", "0.80"],
@@ -171,6 +198,10 @@ PIPELINE_STAGES = {
     "apply-vision-labels": "apply-vision-labels",
     "dedupe-organized": "dedupe",
     "__vision_index__": "index-vision",
+    "__vision_multitag__": "retag-vision-multilabel",
+    "__face_author_match__": "match-face-authors",
+    "__vlm_tag_sample__": "vlm-tag-sample",
+    "__vlm_tag_batch__": "vlm-tag-batch",
     "__vision_calibrator_train__": "train-vision-calibrator",
     "__metadata_index__": "index-metadata",
     "__metadata_backfill__": "metadata-backfill",
@@ -327,6 +358,29 @@ def hardware_env(settings: dict) -> dict[str, str]:
     env["OPENCLIP_STRONG_LOW_CONF_ONLY"] = str(
         settings.get("openclip_strong_low_conf_only") or os.environ.get("OPENCLIP_STRONG_LOW_CONF_ONLY", "true")
     )
+    env["VISION_MULTITAG_THRESHOLD"] = str(
+        settings.get("vision_multitag_threshold") or os.environ.get("VISION_MULTITAG_THRESHOLD", "0.24")
+    )
+    env["VISION_MULTITAG_MAX"] = str(
+        settings.get("vision_multitag_max") or os.environ.get("VISION_MULTITAG_MAX", "8")
+    )
+    env["BGE_SUBTITLE_AUTOTAG"] = str(
+        settings.get("bge_subtitle_autotag") or os.environ.get("BGE_SUBTITLE_AUTOTAG", "true")
+    )
+    env["FACE_AUTHOR_THRESHOLD"] = str(
+        settings.get("face_author_threshold") or os.environ.get("FACE_AUTHOR_THRESHOLD", "0.68")
+    )
+    env["ENABLE_PERCEPTUAL_HASH"] = str(
+        settings.get("enable_perceptual_hash") or os.environ.get("ENABLE_PERCEPTUAL_HASH", "true")
+    )
+    env["SIMILARITY_VISUAL_THRESHOLD"] = str(
+        settings.get("similarity_visual_threshold") or os.environ.get("SIMILARITY_VISUAL_THRESHOLD", "0.96")
+    )
+    env["SIMILARITY_KEEP_STRATEGY"] = str(
+        settings.get("similarity_keep_strategy") or os.environ.get("SIMILARITY_KEEP_STRATEGY", "quality")
+    )
+    env["VLM_API_URL"] = str(settings.get("vlm_api_url") or os.environ.get("VLM_API_URL", ""))
+    env["VLM_MODEL"] = str(settings.get("vlm_model") or os.environ.get("VLM_MODEL", ""))
     env["WHISPER_DEVICE"] = whisper
     env["WHISPER_MODEL"] = settings.get("whisper_model") or os.environ.get("WHISPER_MODEL", "medium")
     env["WHISPER_MODEL_ROOT"] = os.environ.get(
@@ -698,6 +752,15 @@ def run_job(job_id: int, command: str, options: dict | None = None) -> None:
             "OPENCLIP_STRONG_PRETRAINED",
             "OPENCLIP_STRONG_THRESHOLD",
             "OPENCLIP_STRONG_LOW_CONF_ONLY",
+            "VISION_MULTITAG_THRESHOLD",
+            "VISION_MULTITAG_MAX",
+            "BGE_SUBTITLE_AUTOTAG",
+            "FACE_AUTHOR_THRESHOLD",
+            "ENABLE_PERCEPTUAL_HASH",
+            "SIMILARITY_VISUAL_THRESHOLD",
+            "SIMILARITY_KEEP_STRATEGY",
+            "VLM_API_URL",
+            "VLM_MODEL",
             "WHISPER_DEVICE",
             "WHISPER_MODEL",
             "WHISPER_MODEL_ROOT",
@@ -747,6 +810,14 @@ def run_job(job_id: int, command: str, options: dict | None = None) -> None:
             if step == ["__thumbnail_repair__"]
             else "index-vision"
             if step == ["__vision_index__"]
+            else "retag-vision-multilabel"
+            if step == ["__vision_multitag__"]
+            else "match-face-authors"
+            if step == ["__face_author_match__"]
+            else "vlm-tag-sample"
+            if step == ["__vlm_tag_sample__"]
+            else "vlm-tag-batch"
+            if step == ["__vlm_tag_batch__"]
             else "train-vision-calibrator"
             if step == ["__vision_calibrator_train__"]
             else "quality-gate"
@@ -864,7 +935,79 @@ def run_job(job_id: int, command: str, options: dict | None = None) -> None:
                 returncode = 130 if result.get("cancelled") else (0 if result.get("ok") else 1)
             elif step == ["__vision_index__"]:
                 result = import_vision_outputs(Path(output_root))
+                if command == "workflow-ingest-ai":
+                    from .vision import import_clip_embeddings
+
+                    cache = import_clip_embeddings(Path(output_root), only_missing=False,
+                                                   cancel_check=lambda: is_cancel_requested(job_id))
+                    result["clip_cache"] = cache
+                    if cache.get("cancelled"):
+                        returncode = 130
+                    elif not cache.get("ok"):
+                        returncode = 2
                 stdout_parts.append(f"$ index-vision\n{result}")
+            elif step == ["__vision_multitag__"]:
+                from .vision import retag_vision_multilabel
+
+                result, captured = run_internal_with_progress(
+                    job_id,
+                    "retag-vision-multilabel",
+                    lambda: retag_vision_multilabel(
+                        Path(output_root),
+                        progress=metadata_progress_printer,
+                        cancel_check=lambda: is_cancel_requested(job_id),
+                    ),
+                    "multi-label vision tagging running",
+                )
+                stdout_parts.append(f"$ retag-vision-multilabel\n{captured}\n{result}")
+                returncode = 130 if result.get("cancelled") else (0 if result.get("ok") else 1)
+            elif step == ["__face_author_match__"]:
+                from .face_authors import match_faces_to_authors
+
+                result, captured = run_internal_with_progress(
+                    job_id,
+                    "match-face-authors",
+                    lambda: match_faces_to_authors(
+                        Path(output_root),
+                        progress=metadata_progress_printer,
+                        cancel_check=lambda: is_cancel_requested(job_id),
+                    ),
+                    "face author matching running",
+                )
+                stdout_parts.append(f"$ match-face-authors\n{captured}\n{result}")
+                returncode = 130 if result.get("cancelled") else (0 if result.get("ok") else 1)
+            elif step == ["__vlm_tag_sample__"]:
+                from .vlm import tag_media_with_vlm
+
+                result, captured = run_internal_with_progress(
+                    job_id,
+                    "vlm-tag-sample",
+                    lambda: tag_media_with_vlm(
+                        Path(output_root),
+                        limit=20,
+                        progress=metadata_progress_printer,
+                        cancel_check=lambda: is_cancel_requested(job_id),
+                    ),
+                    "VLM sample tagging running",
+                )
+                stdout_parts.append(f"$ vlm-tag-sample\n{captured}\n{result}")
+                returncode = 130 if result.get("cancelled") else (0 if result.get("ok") else 1)
+            elif step == ["__vlm_tag_batch__"]:
+                from .vlm import tag_media_with_vlm
+
+                result, captured = run_internal_with_progress(
+                    job_id,
+                    "vlm-tag-batch",
+                    lambda: tag_media_with_vlm(
+                        Path(output_root),
+                        limit=100,
+                        progress=metadata_progress_printer,
+                        cancel_check=lambda: is_cancel_requested(job_id),
+                    ),
+                    "VLM batch tagging running",
+                )
+                stdout_parts.append(f"$ vlm-tag-batch\n{captured}\n{result}")
+                returncode = 130 if result.get("cancelled") else (0 if result.get("ok") else 1)
             elif step == ["__vision_calibrator_train__"]:
                 result = train_vision_calibrators(Path(output_root))
                 stdout_parts.append(f"$ train-vision-calibrator\n{result}")
@@ -993,6 +1136,9 @@ def run_job(job_id: int, command: str, options: dict | None = None) -> None:
                 if err:
                     stderr_parts.append(f"$ {' '.join(step_args)}\n{err}")
                 returncode = code
+            if step[0] in {"__vision_multitag__", "__vlm_tag_sample__", "__vlm_tag_batch__"}:
+                if returncode == 0 and (result.get("failed") or result.get("skipped") or result.get("skipped_reason")):
+                    returncode = 2
             if returncode not in {0, 2}:
                 break
             update_job_progress(job_id, progress=int(index / max(1, total_steps) * 100), message=f"{stage} done")

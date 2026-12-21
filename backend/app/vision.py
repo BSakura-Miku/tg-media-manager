@@ -291,6 +291,8 @@ def import_clip_embeddings(
             item: dict = {}
             try:
                 item = json.loads(line)
+                if not isinstance(item, dict):
+                    raise ValueError("Invalid embedding record")
                 media_path = str(item.get("media_path") or "")
                 media_id = media_by_path.get(media_path) or media_by_path.get(media_path.replace("\\", "/"))
                 vector = item.get("embedding")
@@ -301,20 +303,23 @@ def import_clip_embeddings(
                     skipped += 1
                     continue
                 values = [float(value) for value in vector]
-                norm = math.sqrt(sum(value * value for value in values)) or 1.0
+                norm = math.sqrt(sum(value * value for value in values))
+                if not math.isfinite(norm) or not norm:
+                    raise ValueError("Invalid embedding")
                 values = [value / norm for value in values]
                 model_name = str(item.get("model") or os.environ.get("OPENCLIP_MODEL", "ViT-L-14"))
                 pretrained = str(
                     item.get("pretrained") or os.environ.get("OPENCLIP_PRETRAINED", "laion2b_s32b_b82k")
                 )
                 model = f"openclip:{model_name}:{pretrained}"
+                packed = pack_vector(values)
                 conn.execute("DELETE FROM media_embeddings WHERE media_id=? AND kind='clip_image'", (media_id,))
                 conn.execute(
                     """
                     INSERT INTO media_embeddings (media_id, kind, model, dim, vector, text, updated_at)
                     VALUES (?, 'clip_image', ?, ?, ?, ?, CURRENT_TIMESTAMP)
                     """,
-                    (media_id, model, len(values), pack_vector(values), media_path[:4000]),
+                    (media_id, model, len(values), packed, media_path[:4000]),
                 )
                 existing_media.add(media_id)
                 imported += 1
@@ -516,4 +521,212 @@ def vision_calibrator_status(root: Path | None = None) -> dict:
         "embedding_rows": embedding_rows,
         "feedback": [dict(row) for row in feedback],
         "models": [dict(row) for row in models],
+    }
+
+
+def _l2_normalize(vector: list[float]) -> list[float]:
+    norm = math.sqrt(sum(float(v) * float(v) for v in vector))
+    if norm <= 0:
+        return []
+    return [float(v) / norm for v in vector]
+
+
+def retag_vision_multilabel(
+    root: Path | None = None,
+    *,
+    min_score: float | None = None,
+    max_tags: int | None = None,
+    top_k_per_dim: int = 2,
+    text_encoder=None,
+    progress: ProgressCallback | None = None,
+    cancel_check: CancelCheck | None = None,
+) -> dict:
+    """Assign rich multi-dimensional tags from cached OpenCLIP image vectors without rescanning frames."""
+    from .db import get_settings
+    from .vectors import batch_cosine_scores
+    from .vision_taxonomy import load_vision_prompts
+
+    init_db()
+    root = root or output_root()
+    settings = get_settings()
+    if min_score is None:
+        raw_min = settings.get("vision_multitag_threshold") or os.environ.get("VISION_MULTITAG_THRESHOLD", "0.24")
+        try:
+            min_score = max(0.05, min(0.95, float(raw_min)))
+        except ValueError:
+            min_score = 0.24
+    if max_tags is None:
+        raw_max = settings.get("vision_multitag_max") or os.environ.get("VISION_MULTITAG_MAX", "8")
+        try:
+            max_tags = max(1, min(30, int(raw_max)))
+        except ValueError:
+            max_tags = 8
+
+    if (root / "_MANIFESTS" / "vision_embeddings.jsonl").is_file():
+        cache = import_clip_embeddings(root, progress=progress, cancel_check=cancel_check, only_missing=True)
+        if cache.get("cancelled"):
+            return cache
+
+    entries = load_vision_prompts()
+    if not entries:
+        return {"ok": False, "error": "No vision prompts configured", "processed": 0, "tags_assigned": 0}
+
+    with connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT e.media_id, e.model, e.dim, e.vector
+            FROM media_embeddings e
+            JOIN media_items m ON m.id=e.media_id
+            WHERE m.root=? AND m.missing_since IS NULL AND m.risk_state='normal' AND e.kind='clip_image'
+            ORDER BY e.model, e.media_id
+            """,
+            (str(root),),
+        ).fetchall()
+
+    if not rows:
+        return {"ok": True, "processed": 0, "tags_assigned": 0, "skipped_reason": "no clip_image vectors"}
+
+    grouped: dict[tuple[str, int], list[dict]] = defaultdict(list)
+    for row in rows:
+        dim = int(row["dim"] or 0)
+        if dim > 0 and row["vector"]:
+            grouped[(str(row["model"] or ""), dim)].append(dict(row))
+
+    def encode_texts(texts: list[str], model_name: str) -> list[list[float]]:
+        if text_encoder is not None:
+            return text_encoder(texts, model_name)
+        from .search import openclip_text_vectors_batch
+
+        return openclip_text_vectors_batch(texts, expected_model=model_name)
+
+    total = sum(len(items) for items in grouped.values())
+    processed = 0
+    tags_assigned = 0
+    if progress:
+        progress("retag-vision-multilabel", 0, total, "encoding vision prompts")
+
+    with connect() as conn:
+        rejected_pairs = {
+            (int(r["media_id"]), str(r["tag"]))
+            for r in conn.execute(
+                """
+                SELECT t.media_id, t.tag
+                FROM media_tags t
+                JOIN media_items m ON m.id=t.media_id
+                WHERE m.root=? AND t.state='rejected'
+                """,
+                (str(root),),
+            ).fetchall()
+        }
+        manual_pairs = {
+            (int(r["media_id"]), str(r["tag"]))
+            for r in conn.execute(
+                """
+                SELECT t.media_id, t.tag
+                FROM media_tags t
+                JOIN media_items m ON m.id=t.media_id
+                WHERE m.root=? AND t.source='manual'
+                """,
+                (str(root),),
+            ).fetchall()
+        }
+
+        for (model_name, dim), items in grouped.items():
+            if cancel_check and cancel_check():
+                conn.commit()
+                return {"ok": False, "cancelled": True, "processed": processed, "tags_assigned": tags_assigned}
+
+            # Encode each entry's English prompts once and average into a tag prototype.
+            flat_prompts: list[str] = []
+            spans: list[tuple[dict, int, int]] = []
+            for entry in entries:
+                prompts = [str(p).strip() for p in entry.get("prompts") or [] if str(p).strip()]
+                if not prompts:
+                    continue
+                start = len(flat_prompts)
+                flat_prompts.extend(prompts)
+                spans.append((entry, start, len(flat_prompts)))
+            encoded = encode_texts(flat_prompts, model_name)
+            if len(encoded) != len(flat_prompts):
+                continue
+            prototypes: list[tuple[dict, list[float]]] = []
+            for entry, start, end in spans:
+                vecs = [v for v in encoded[start:end] if v and len(v) == dim]
+                if not vecs:
+                    continue
+                avg = [sum(v[i] for v in vecs) / len(vecs) for i in range(dim)]
+                normed = _l2_normalize(avg)
+                if normed:
+                    prototypes.append((entry, normed))
+            if not prototypes:
+                continue
+
+            blobs = [item["vector"] for item in items]
+            media_ids = [int(item["media_id"]) for item in items]
+
+            # Compute score matrix: [num_protos][num_items] using vectorized batch_cosine_scores.
+            proto_scores: list[list[float]] = []
+            for _entry, pvec in prototypes:
+                if cancel_check and cancel_check():
+                    return {"ok": False, "cancelled": True, "processed": processed, "tags_assigned": tags_assigned}
+                proto_scores.append(batch_cosine_scores(pvec, blobs, dim))
+
+            for idx, media_id in enumerate(media_ids):
+                if idx % 200 == 0 and cancel_check and cancel_check():
+                    return {"ok": False, "cancelled": True, "processed": processed, "tags_assigned": tags_assigned}
+                conn.execute(
+                    "DELETE FROM media_tags WHERE source='openclip-multi' AND state!='rejected' AND media_id=?",
+                    (media_id,),
+                )
+                by_dim: dict[str, list[tuple[float, dict]]] = defaultdict(list)
+                for p_idx, (entry, _pvec) in enumerate(prototypes):
+                    score = proto_scores[p_idx][idx]
+                    if not math.isfinite(score) or score < min_score:
+                        continue
+                    dimension = str(entry.get("dimension") or "vision")
+                    by_dim[dimension].append((score, entry))
+                picked: list[tuple[float, dict]] = []
+                for _dimension, dim_hits in by_dim.items():
+                    dim_hits.sort(key=lambda pair: pair[0], reverse=True)
+                    picked.extend(dim_hits[: max(1, int(top_k_per_dim))])
+                picked.sort(key=lambda pair: pair[0], reverse=True)
+                for score, entry in picked[:max_tags]:
+                    tag = str(entry["tag"])
+                    if (media_id, tag) in rejected_pairs or (media_id, tag) in manual_pairs:
+                        continue
+                    category = str(entry.get("dimension") or category_for_tag(tag))
+                    # Calibrate cosine range (~0.20-0.40) into intuitive confidence (~0.50-0.98).
+                    conf = round(max(0.0, min(0.99, (score - 0.10) * 2.5)), 4)
+                    state = "confirmed" if score >= (min_score + 0.05) else "pending"
+                    tags_assigned += conn.execute(
+                        """
+                        INSERT OR IGNORE INTO media_tags (media_id, tag, category, confidence, source, state)
+                        VALUES (?, ?, ?, ?, 'openclip-multi', ?)
+                        """,
+                        (media_id, tag, category, conf, state),
+                    ).rowcount
+                processed += 1
+                if processed % 200 == 0:
+                    conn.commit()
+                    if progress:
+                        progress("retag-vision-multilabel", processed, total, f"{tags_assigned} tags")
+        conn.commit()
+        conn.execute(
+            "INSERT INTO media_operations (operation, detail) VALUES (?, ?)",
+            (
+                "retag_vision_multilabel",
+                f"processed={processed} tags_assigned={tags_assigned} min_score={min_score} max_tags={max_tags} root={root}",
+            ),
+        )
+    if progress:
+        progress("retag-vision-multilabel", total, total, f"{tags_assigned} tags")
+    return {
+        "ok": processed > 0,
+        "skipped": total - processed,
+        "error": "" if processed else "No matching OpenCLIP text encoder for cached image vectors",
+        "processed": processed,
+        "tags_assigned": tags_assigned,
+        "min_score": min_score,
+        "max_tags": max_tags,
+        "root": str(root),
     }

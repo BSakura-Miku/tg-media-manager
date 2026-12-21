@@ -524,6 +524,7 @@ export function MediaViewer({
   }
 
   function handlePhotoPointerDown(event) {
+    if (event.target?.closest?.('.photoHud')) return;
     if (photoScale <= 1) return;
     event.preventDefault();
     event.currentTarget.setPointerCapture?.(event.pointerId);
@@ -989,7 +990,12 @@ export function MediaViewer({
                       transform: `translate3d(${photoOffset.x}px, ${photoOffset.y}px, 0) scale(${photoScale}) rotate(${photoRotation}deg)`,
                     }}
                   />
-                  <div className="photoHud" onClick={event => event.stopPropagation()} onDoubleClick={event => event.stopPropagation()}>
+                  <div
+                    className="photoHud"
+                    onPointerDown={event => event.stopPropagation()}
+                    onClick={event => event.stopPropagation()}
+                    onDoubleClick={event => event.stopPropagation()}
+                  >
                     <button
                       type="button"
                       className="hudBtn"
@@ -1038,15 +1044,6 @@ export function MediaViewer({
                       <RotateCw size={15} />
                     </button>
                     <span className="hudDivider" aria-hidden="true" />
-                    <a
-                      className="hudBtn linkIconBtn"
-                      href={fileUrl}
-                      download={data.filename || true}
-                      title={t.downloadOriginal || 'Download'}
-                      aria-label={t.downloadOriginal || 'Download'}
-                    >
-                      <Download size={15} />
-                    </a>
                     <button
                       type="button"
                       className="hudBtn"

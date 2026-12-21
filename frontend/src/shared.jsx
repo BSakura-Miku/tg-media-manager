@@ -1,4 +1,4 @@
-import { CheckCircle2, XCircle, Activity, Heart, Save, Sun, Moon } from 'lucide-react';
+import { CheckCircle2, XCircle, Activity, Heart, LockKeyhole, Sun, Moon } from 'lucide-react';
 import { isStaleJob, isInterruptedJob, isCancelledJob, mediaAspectRatio } from './appLogic.js';
 import { workflowSteps } from './navigation.js';
 import React, { useState } from 'react';
@@ -105,7 +105,7 @@ export function Empty({ label }) {
 }
 
 export function displayVersion(version) {
-  return version?.version || 'v2.1.0';
+  return version?.version || 'v2.1.1';
 }
 
 export function buildLabel(version, t) {
@@ -211,15 +211,17 @@ export function LoginScreen({ login, error, theme, setTheme, t, version }) {
   return (
     <main className="loginShell">
       <section className="loginPanel">
-        <Brand version={version} t={t} showBuild />
+        <div className="loginHead">
+          <Brand version={version} t={t} showBuild />
+          <button className="iconButton" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} title="Theme" aria-label="Theme">{theme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}</button>
+        </div>
         <h1>{t.login}</h1>
         <p>{t.privacyCopy}</p>
         {error && <div className="alert" role="alert">{error}</div>}
         <form className="loginForm" onSubmit={async event => { event.preventDefault(); setSubmitting(true); try { await login(password); } catch {} finally { setSubmitting(false); } }}>
           <label>{t.password}<input type="password" value={password} onChange={event => setPassword(event.target.value)} autoFocus /></label>
-          <button type="submit" disabled={submitting || !password}><Save size={16} />{submitting ? t.loading : t.unlock}</button>
+          <button type="submit" disabled={submitting || !password}><LockKeyhole size={16} />{submitting ? t.loading : t.unlock}</button>
         </form>
-        <button className="iconButton" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} title="Theme">{theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}</button>
       </section>
     </main>
   );

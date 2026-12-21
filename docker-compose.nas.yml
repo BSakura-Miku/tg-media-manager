@@ -1,5 +1,5 @@
 x-runtime: &runtime
-  image: ${TG_MEDIA_MANAGER_IMAGE:-tg-media-manager:2.1.0-amd64}
+  image: ${TG_MEDIA_MANAGER_IMAGE:-tg-media-manager:2.1.1-amd64}
   platform: linux/amd64
 
   restart: unless-stopped
@@ -42,6 +42,7 @@ x-media-env: &media-env
   SENSEVOICE_GGUF_MODEL: /models/sensevoice/SenseVoiceSmall.gguf
   SENSEVOICE_GGUF_URL: ${SENSEVOICE_GGUF_URL:-}
   CUSTOM_DETECTOR_ONNX_URL: ${CUSTOM_DETECTOR_ONNX_URL:-}
+  ALLOW_CUSTOM_VLM_URL: ${ALLOW_CUSTOM_VLM_URL:-false}  # 仅在信任内网视觉服务时开启
   MODEL_ALLOW_HTTP_DOWNLOADS: ${MODEL_ALLOW_HTTP_DOWNLOADS:-false}
   MODEL_REQUIRE_SHA256_CUSTOM: ${MODEL_REQUIRE_SHA256_CUSTOM:-true}
   MODEL_MAX_DOWNLOAD_BYTES: ${MODEL_MAX_DOWNLOAD_BYTES:-17179869184}

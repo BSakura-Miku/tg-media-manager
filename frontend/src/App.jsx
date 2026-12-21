@@ -40,6 +40,7 @@ export function App() {
   const [authors, setAuthors] = useState([]);
   const [faces, setFaces] = useState([]);
   const [faceSuggestions, setFaceSuggestions] = useState([]);
+  const [faceAuthorSuggestions, setFaceAuthorSuggestions] = useState([]);
   const [settings, setSettings] = useState(null);
   const [models, setModels] = useState({ root: '/models', models: [] });
   const [modelDrafts, setModelDrafts] = useState({});
@@ -124,10 +125,12 @@ export function App() {
       signal => Promise.all([
         api('/api/face-groups', { signal }).catch(exc => { if (isAbortError(exc)) throw exc; return []; }),
         api('/api/face-merge-suggestions', { signal }).catch(exc => { if (isAbortError(exc)) throw exc; return []; }),
+        api('/api/face-author-suggestions', { signal }).catch(exc => { if (isAbortError(exc)) throw exc; return []; }),
       ]),
-      ([groups, suggestions]) => {
+      ([groups, suggestions, authorSuggestions]) => {
         setFaces(groups || []);
         setFaceSuggestions(suggestions || []);
+        setFaceAuthorSuggestions(authorSuggestions || []);
       },
     );
   }
@@ -208,6 +211,10 @@ export function App() {
     localStorage.setItem('language', language);
     document.documentElement.lang = language;
   }, [language]);
+
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [active]);
 
   useEffect(() => {
     const syncLocation = () => setActiveState(pageFromLocation());
@@ -328,6 +335,7 @@ export function App() {
   }
 
   async function start(command) {
+    if (command.startsWith('vlm-tag-') && !window.confirm(t.confirmVlm)) return;
     if (command.startsWith('workflow-')) {
       const ok = window.confirm(t.workflowConfirm);
       if (!ok) return;
@@ -815,7 +823,7 @@ export function App() {
         {active === 'models' && <ModelsPanel catalog={models} drafts={modelDrafts} setDrafts={setModelDrafts} manifestDraft={manifestDraft} setManifestDraft={setManifestDraft} modelDraftDirtyRef={modelDraftDirtyRef} manifestDraftDirtyRef={manifestDraftDirtyRef} saveModelSource={saveModelSource} saveManifestSource={saveManifestSource} pullModel={pullModel} deleteModel={deleteModel} start={start} busy={busy || hasRunning} t={t} />}
         {active === 'diagnostics' && <DiagnosticsPanel diagnostics={diagnostics} refresh={loadDiagnostics} start={start} busy={busy || hasRunning} t={t} />}
         {active === 'authors' && <AuthorsPanel authors={authors} renameAuthor={renameAuthor} excludeAuthor={excludeAuthor} syncAuthors={syncAuthors} onDeleted={removeMediaFromLists} onPatched={patchMediaInLists} mediaZoom={mediaZoom} t={t} />}
-        {active === 'faces' && <FaceGroupsPanel faces={faces} suggestions={faceSuggestions} nameFace={nameFace} mergeFace={mergeFace} mergeNamedFaces={mergeNamedFaces} onDeleted={removeMediaFromLists} onPatched={patchMediaInLists} mediaZoom={mediaZoom} t={t} />}
+        {active === 'faces' && <FaceGroupsPanel faces={faces} suggestions={faceSuggestions} authorSuggestions={faceAuthorSuggestions} start={start} busy={busy || hasRunning} nameFace={nameFace} mergeFace={mergeFace} mergeNamedFaces={mergeNamedFaces} onDeleted={removeMediaFromLists} onPatched={patchMediaInLists} mediaZoom={mediaZoom} t={t} />}
         {active === 'logs' && <LogsPanel jobs={jobs} applied={applied} openJob={openJob} setActive={setActive} t={t} />}
         {active === 'settings' && <SettingsPanel settings={settings} setSettings={updateSettings} saveSettings={saveSettings} changePassword={changePassword} browse={browse} directories={directories} browsePath={browsePath} setBrowsePath={setBrowsePath} monitor={monitor} checkMonitorNow={checkMonitorNow} t={t} />}
       </section>

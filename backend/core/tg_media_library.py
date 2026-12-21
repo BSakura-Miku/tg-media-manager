@@ -1526,19 +1526,24 @@ def face_setup() -> None:
     print("No face data is uploaded by this script.")
 
 
-VISION_PROMPTS = [
-    ("JK学生", ["student uniform", "Japanese school uniform", "JK style uniform"]),
-    ("水手服制服", ["sailor uniform", "Japanese sailor school uniform", "pleated skirt uniform"]),
-    ("死库水泳装", ["school swimsuit", "one piece swimsuit", "competition swimsuit"]),
-    ("COS角色", ["cosplay costume", "anime cosplay", "game character cosplay", "maid costume"]),
-    ("黑丝白丝", ["black stockings", "white stockings", "pantyhose", "thigh high socks"]),
-    ("自拍露脸", ["selfie portrait", "face selfie", "mirror selfie"]),
-    ("室外户外", ["outdoor scene", "street outdoor photo", "park beach outdoor scene"]),
-    ("室内居家", ["indoor bedroom scene", "indoor room photo", "hotel room indoor scene"]),
-    ("足交足控", ["feet close up", "bare feet close up", "stocking feet close up"]),
-    ("调教捆绑", ["bondage accessories", "collar restraint", "rope restraint"]),
-    ("道具自慰", ["adult toy", "vibrator", "toy in hand"]),
-]
+try:
+    from backend.app.vision_taxonomy import load_legacy_vision_prompts
+
+    VISION_PROMPTS = load_legacy_vision_prompts()
+except Exception:
+    VISION_PROMPTS = [
+        ("JK学生", ["student uniform", "Japanese school uniform", "JK style uniform"]),
+        ("水手服制服", ["sailor uniform", "Japanese sailor school uniform", "pleated skirt uniform"]),
+        ("死库水泳装", ["school swimsuit", "one piece swimsuit", "competition swimsuit"]),
+        ("COS角色", ["cosplay costume", "anime cosplay", "game character cosplay", "maid costume"]),
+        ("黑丝白丝", ["black stockings", "white stockings", "pantyhose", "thigh high socks"]),
+        ("自拍露脸", ["selfie portrait", "face selfie", "mirror selfie"]),
+        ("户外露出", ["outdoor scene", "street outdoor photo", "park beach outdoor scene"]),
+        ("室内居家", ["indoor bedroom scene", "indoor room photo", "hotel room indoor scene"]),
+        ("足交足控", ["feet close up", "bare feet close up", "stocking feet close up"]),
+        ("调教捆绑", ["bondage accessories", "collar restraint", "rope restraint"]),
+        ("道具自慰", ["adult toy", "vibrator", "toy in hand"]),
+    ]
 
 
 def load_open_clip_backend(strong: bool = False):
@@ -2050,12 +2055,23 @@ def union_face_pairs_vectorized(items: list[dict], parent: list[int], threshold:
     return True
 
 
-def face_cluster(config: Config, threshold: float) -> None:
+def face_cluster(config: Config, threshold: float, preserve_names: bool = False) -> None:
     face_index = config.manifests / "face_index.csv"
     if not face_index.exists():
         raise SystemExit("face_index.csv not found. Run face-scan first.")
     items = []
     seen_faces = set()
+    # An unattended scan must never recycle a manually named group ID.
+    aliases = read_face_aliases(config) if preserve_names else {}
+    previous = config.manifests / "face_groups.csv"
+    def identity(row):
+        return (row.get("media_path"), row.get("frame_path"), row.get("bbox"))
+    named = {}
+    retained = defaultdict(list)
+    if aliases and previous.is_file():
+        for old in dict_rows_from_csv(previous):
+            if old.get("face_group") in aliases and old.get("bbox"):
+                named[identity(old)] = old["face_group"]
     for row in dict_rows_from_csv(face_index):
         if row.get("error") or not row.get("embedding"):
             continue
@@ -2071,6 +2087,9 @@ def face_cluster(config: Config, threshold: float) -> None:
         if face_key in seen_faces:
             continue
         seen_faces.add(face_key)
+        if identity(row) in named:
+            retained[named[identity(row)]].append(row)
+            continue
         items.append({
             **row,
             "embedding_vec": emb,
@@ -2111,8 +2130,14 @@ def face_cluster(config: Config, threshold: float) -> None:
         buckets[find(idx)].append(item)
     groups = list(buckets.values())
     rows = []
-    for idx, group in enumerate(groups, start=1):
-        gid = f"FaceGroup_{idx:06d}"
+    assigned = list(retained.items())
+    idx = 1
+    for group in groups:
+        while f"FaceGroup_{idx:06d}" in aliases:
+            idx += 1
+        assigned.append((f"FaceGroup_{idx:06d}", group))
+        idx += 1
+    for gid, group in assigned:
         media = sorted({g["media_path"] for g in group})
         representative = max(group, key=face_area)
         for g in group:
@@ -2128,12 +2153,14 @@ def face_cluster(config: Config, threshold: float) -> None:
                 "group_media_count": len(media),
             })
     out = config.manifests / "face_groups.csv"
-    with out.open("w", newline="", encoding="utf-8-sig") as handle:
+    temp = out.with_suffix(".csv." + uuid4().hex)
+    with temp.open("x", newline="", encoding="utf-8-sig") as handle:
         fields = ["face_group", "media_path", "frame_path", "bbox", "area", "det_score", "representative_frame", "group_face_count", "group_media_count"]
         writer = csv.DictWriter(handle, fieldnames=fields)
         writer.writeheader()
         writer.writerows(rows)
-    print(f"face_groups {len(groups)} groups {len(rows)} rows")
+    temp.replace(out)
+    print(f"face_groups {len(assigned)} groups {len(rows)} rows")
 
 
 def refresh_face_group_metadata(rows: list[dict]) -> list[dict]:
@@ -2885,6 +2912,7 @@ def parse_args() -> argparse.Namespace:
     vision_scan_cmd.add_argument("--limit", type=int)
 
     face_cluster_cmd = sub.add_parser("face-cluster")
+    face_cluster_cmd.add_argument("--preserve-names", action="store_true")
     face_cluster_cmd.add_argument("--threshold", type=float, default=0.80)
 
     face_apply_cmd = sub.add_parser("apply-face-groups")
@@ -2976,7 +3004,7 @@ def dispatch(config, args):
     elif args.command == "vision-scan":
         vision_scan(config, args.limit)
     elif args.command == "face-cluster":
-        face_cluster(config, args.threshold)
+        face_cluster(config, args.threshold, preserve_names=args.preserve_names)
     elif args.command == "face-cluster-report":
         face_cluster_report(config)
     elif args.command == "apply-face-groups":

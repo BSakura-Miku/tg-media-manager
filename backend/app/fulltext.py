@@ -57,6 +57,7 @@ def refresh(cancel=None):
                     """INSERT INTO media_fts(rowid,body)
                     SELECT m.id, m.filename||' '||m.original_name||' '||m.author||' '||m.person||' '||
                         m.scene||' '||m.platform||' '||m.quality||' '||COALESCE(tr.text,'')||' '||
+                        COALESCE((SELECT detail FROM media_operations WHERE media_id=m.id AND operation='vlm_caption' ORDER BY id DESC LIMIT 1),'')||' '||
                         COALESCE((SELECT group_concat(tag, ' ') FROM media_tags WHERE media_id=m.id AND state!='rejected'),'')
                     FROM media_items m LEFT JOIN media_transcripts tr ON tr.media_id=m.id
                     WHERE m.id IN (SELECT id FROM search_dirty WHERE id BETWEEN ? AND ?)""",

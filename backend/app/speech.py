@@ -117,7 +117,57 @@ def audio_tags_for_transcript(text: str, language: str, source: str) -> list[dic
             "source": source,
             "state": "confirmed",
         }
+    else:
+        has_bgm = any(tok.upper() in {"BGM", "MUSIC"} for tok in tokens)
+        label = "纯背景音乐" if has_bgm else "无对白"
+        tags[("audio_event", label)] = {
+            "tag": label,
+            "category": "audio_event",
+            "confidence": 0.8,
+            "source": source,
+            "state": "confirmed",
+        }
     return list(tags.values())
+
+
+SUBTITLE_THEME_PROTOTYPES: list[tuple[str, str, str]] = [
+    ("content_type", "剧情对白", "角色扮演 对白 台词 剧情 互动 对话"),
+    ("shooting_method", "自拍口播", "大家好 今天 分享 视频 直播 欢迎 介绍"),
+    ("voice_mood", "日常聊天", "聊天 说话 闲聊 生活 日常 开心 分享"),
+    ("voice_mood", "撒娇互动", "撒娇 害羞 喜欢 乖 听话 亲密"),
+    ("voice_mood", "低语耳语", "小声 悄悄 耳边 轻声 低语 安静"),
+    ("scene_environment", "户外出行", "户外 外出 街上 公园 散步 旅行 车里"),
+]
+
+
+def subtitle_semantic_tags(text: str, source: str = "subtitle-semantic", threshold: float = 0.68) -> list[dict]:
+    cleaned = (text or "").strip()
+    if not cleaned or not configured_bool("BGE_SUBTITLE_AUTOTAG", True):
+        return []
+    try:
+        from .search import bge_text_vector
+        from .vectors import cosine_similarity
+
+        text_vec = bge_text_vector(cleaned[:1500])
+        if not text_vec:
+            return []
+        hits: list[dict] = []
+        for category, label, proto_text in SUBTITLE_THEME_PROTOTYPES:
+            pvec = bge_text_vector(proto_text)
+            if not pvec or len(pvec) != len(text_vec):
+                continue
+            score = cosine_similarity(text_vec, pvec)
+            if score >= threshold:
+                hits.append({
+                    "tag": label,
+                    "category": category,
+                    "confidence": round(min(0.95, score), 4),
+                    "source": source,
+                    "state": "confirmed" if score >= threshold + 0.08 else "pending",
+                })
+        return hits[:4]
+    except Exception:
+        return []
 
 
 def configured_seconds(env_name: str, default: int = 0) -> int:
@@ -192,6 +242,86 @@ def extract_audio_wav(video: Path, wav: Path, max_seconds: int | None = None) ->
     cmd.append(str(wav))
     returncode, _stdout, stderr = run_cancelable_command(cmd)
     return returncode == 0 and wav.exists() and wav.stat().st_size > 0, stderr[-1000:]
+
+
+def probe_media_duration(video: Path) -> float:
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        str(video),
+    ]
+    try:
+        res = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
+        return max(0.0, float((res.stdout or "0").strip() or "0"))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0.0
+
+
+def build_multipoint_ffmpeg_command(
+    video: Path,
+    wav: Path,
+    duration: float,
+    sample_seconds: int = 15,
+    points: int = 3,
+) -> list[str]:
+    safe_sample = max(5, int(sample_seconds))
+    safe_points = max(1, min(5, int(points)))
+    if duration <= safe_sample * safe_points + 15:
+        return [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(video),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-t",
+            str(safe_sample * safe_points),
+            str(wav),
+        ]
+    offsets = [round((duration - safe_sample) * idx / max(1, safe_points - 1), 2) for idx in range(safe_points)]
+    filter_parts = [
+        f"[0:a]atrim=start={offset}:duration={safe_sample},asetpts=PTS-STARTPTS[a{idx}]"
+        for idx, offset in enumerate(offsets)
+    ]
+    inputs = "".join(f"[a{idx}]" for idx in range(safe_points))
+    filter_complex = ";".join(filter_parts) + f";{inputs}concat=n={safe_points}:v=0:a=1[outa]"
+    return [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(video),
+        "-filter_complex",
+        filter_complex,
+        "-map",
+        "[outa]",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        str(wav),
+    ]
+
+
+def extract_multipoint_audio_wav(
+    video: Path,
+    wav: Path,
+    sample_seconds: int = 15,
+    points: int = 3,
+) -> tuple[bool, str]:
+    duration = probe_media_duration(video)
+    cmd = build_multipoint_ffmpeg_command(video, wav, duration, sample_seconds=sample_seconds, points=points)
+    returncode, _stdout, stderr = run_cancelable_command(cmd)
+    if returncode == 0 and wav.exists() and wav.stat().st_size > 0:
+        return True, ""
+    return extract_audio_wav(video, wav, max_seconds=max(10, int(sample_seconds)))
 
 
 def audio_stream_start_offset(video: Path) -> float:
@@ -628,17 +758,16 @@ def subtitle_for_media(media_id: int, mode: str = "original") -> tuple[str, Path
 
 def save_audio_tags(conn, media_id: int, tag_text: str, language: str, source: str, replace: bool = True) -> int:
     if replace:
-        conn.execute("DELETE FROM media_tags WHERE media_id=? AND source=?", (media_id, source))
+        conn.execute("DELETE FROM media_tags WHERE media_id=? AND source=? AND state!='rejected'", (media_id, source))
     inserted = 0
     for tag in audio_tags_for_transcript(tag_text, language, source):
-        conn.execute(
+        inserted += conn.execute(
             """
-            INSERT OR REPLACE INTO media_tags (media_id, tag, category, confidence, source, state)
+            INSERT OR IGNORE INTO media_tags (media_id, tag, category, confidence, source, state)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
             (media_id, tag["tag"], tag["category"], tag["confidence"], tag["source"], tag["state"]),
-        )
-        inserted += 1
+        ).rowcount
     return inserted
 
 
@@ -675,13 +804,28 @@ def save_transcript(conn, media_id: int, result: dict, model_name: str, include_
             ),
         )
         conn.execute(
-            "DELETE FROM media_tags WHERE media_id=? AND source IN ('audio', 'sensevoice-gguf', 'faster-whisper', 'stable-faster-whisper', 'transcript', 'sensevoice-audio', 'funasr-nano-onnx')",
+            "DELETE FROM media_tags WHERE media_id=? AND state!='rejected' AND source IN ('subtitle-semantic', 'audio', 'sensevoice-gguf', 'faster-whisper', 'stable-faster-whisper', 'transcript', 'sensevoice-audio', 'funasr-nano-onnx')",
             (media_id,),
         )
         if include_text_tags:
             tag_text = str(result.get("tag_text") or text)
             tag_source = "sensevoice-audio" if engine == "sensevoice-gguf" else "transcript"
             save_audio_tags(conn, media_id, tag_text, language, tag_source, replace=False)
+            for sem_tag in subtitle_semantic_tags(text):
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO media_tags (media_id, tag, category, confidence, source, state)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        media_id,
+                        sem_tag["tag"],
+                        sem_tag["category"],
+                        sem_tag["confidence"],
+                        sem_tag["source"],
+                        sem_tag["state"],
+                    ),
+                )
         conn.execute(
             "INSERT INTO media_operations (media_id, operation, detail) VALUES (?, 'transcribe', ?)",
             (
@@ -1194,16 +1338,25 @@ def transcribe_videos(root: Path, limit: int | None = 12, model_size: str = "med
                         conn.commit()
                         if (
                             result.get("engine") != "sensevoice-gguf"
-                            and audio_tag_mode in {"sensevoice-sample", "sensevoice-full"}
+                            and audio_tag_mode in {"sensevoice-sample", "sensevoice-multipoint", "sensevoice-full"}
                             and sensevoice_available
                         ):
                             try:
                                 tag_wav = wav
-                                if audio_tag_mode == "sensevoice-sample" and audio_tag_sample_seconds > 0:
+                                if audio_tag_mode in {"sensevoice-sample", "sensevoice-multipoint"}:
                                     tag_wav = tmp_root / f"{row['id']}.tags.wav"
-                                    tag_ok, tag_audio_error = extract_audio_wav(
-                                        path, tag_wav, audio_tag_sample_seconds
-                                    )
+                                    if audio_tag_mode == "sensevoice-multipoint":
+                                        point_seconds = max(10, (audio_tag_sample_seconds // 2) if audio_tag_sample_seconds > 0 else 15)
+                                        tag_ok, tag_audio_error = extract_multipoint_audio_wav(
+                                            path, tag_wav, sample_seconds=point_seconds, points=3
+                                        )
+                                    elif audio_tag_sample_seconds > 0:
+                                        tag_ok, tag_audio_error = extract_audio_wav(
+                                            path, tag_wav, audio_tag_sample_seconds
+                                        )
+                                    else:
+                                        tag_wav = wav
+                                        tag_ok, tag_audio_error = True, ""
                                     if not tag_ok:
                                         if cancel_requested() or "cancelled" in str(tag_audio_error or "").lower():
                                             return {

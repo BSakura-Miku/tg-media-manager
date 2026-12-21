@@ -363,7 +363,22 @@
   background: #18181d;
   color: #fafafa;
 }
-.hudSubtitleWrap.isUnavailable { opacity: 0.4; }
+.viewerInfo .row strong {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.loginHead {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.smartHero {
+  justify-content: flex-end;
+  margin-bottom: 10px;
+}
+.hudSubtitleWrap.isUnavailable { opacity: 0.62; }
+.hudSubtitleWrap.isUnavailable select { color: #d4d4d8; }
 .hudDivider {
   width: 1px;
   height: 18px;
@@ -969,6 +984,7 @@
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
   gap: 12px;
+  align-items: start;
 }
 .diagnosticCard,
 .capabilityCard,
@@ -996,13 +1012,18 @@
 }
 .diagnosticTop span,
 .capabilityTop span {
-  font-size: 11.5px;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--surface);
   color: var(--muted);
-  font-variant-numeric: tabular-nums;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  flex-shrink: 0;
   white-space: nowrap;
 }
+.capabilityCard.ready .capabilityTop span { background: var(--good-soft); color: var(--good); }
+.capabilityCard.partial .capabilityTop span { background: var(--warn-soft); color: var(--warn); }
+.capabilityCard.missing .capabilityTop span { background: var(--surface); color: var(--muted); }
 .coverageTrack {
   height: 5px;
   border-radius: 999px;
@@ -1052,22 +1073,40 @@
 .modelCard.needs_url .modelCardTop b { background: var(--warn-soft); color: var(--warn); }
 .modelMeta {
   display: grid;
-  gap: 5px;
+  gap: 6px;
   font-size: 11.5px;
 }
 .modelMeta > div {
   display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
   justify-content: space-between;
-  gap: 8px;
+  gap: 2px 8px;
   min-width: 0;
 }
 .modelMeta span { color: var(--muted); flex-shrink: 0; }
-.modelMeta strong,
+.modelMeta strong {
+  color: var(--text);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .modelMeta a {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
+  max-width: 100%;
+}
+.modelMeta small {
+  flex: 1 0 100%;
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.35;
 }
 .modelSourceForm {
   display: grid;

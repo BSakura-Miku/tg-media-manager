@@ -1,8 +1,16 @@
 # TG Media Manager
 
-**v2.1.0** · [升级、运维与回滚说明](docs/v2-upgrade.md)
+**v2.1.1** · [升级、运维与回滚说明](docs/v2-upgrade.md)
 
 Local Dockerized manager for a Telegram-downloaded media library.
+
+## v2.1.1 使用提示
+
+- 数据库沿用 Schema 10。AI 入库包含文件整理和移动，启用前请检查源目录。默认保留已有监控流程。
+- 相似组只提供逐项处理。仅完全重复组支持批量回收，执行时会再次校验保留文件与每个副本的 SHA-256。
+- 视觉模型与图像向量需要匹配。切换多语言 OpenCLIP 模型后，先重新运行视觉扫描并更新视觉向量。多语言权重需另外下载。
+- VLM 默认未配置。开启打标后会发送缩小后的图片，中文查询翻译需要单独开启。仅使用可信服务，公网地址需 HTTPS。NAS 若要使用内网地址，可在受限环境文件中设置 `ALLOW_CUSTOM_VLM_URL=true` 并重建两个服务。
+- 画面描述可直接用普通搜索查找。语义向量需要运行文本语义索引后更新。
 
 ## Quick Start
 
@@ -94,10 +102,10 @@ The NAS image can also be transferred without Docker Hub:
 
 ```bash
 docker buildx build --platform linux/amd64 \
-  --build-arg APP_SEMVER=2.1.0 \
-  -t tg-media-manager:2.1.0-amd64 \
+  --build-arg APP_SEMVER=2.1.1 \
+  -t tg-media-manager:2.1.1-amd64 \
   -f docker/Dockerfile.clip --load .
-docker save tg-media-manager:2.1.0-amd64 -o /tmp/tg-media-manager-2.1.0.tar
+docker save tg-media-manager:2.1.1-amd64 -o /tmp/tg-media-manager-2.1.1.tar
 ```
 
 Back up the database before changing the image. Because SQLite runs in WAL

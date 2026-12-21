@@ -67,6 +67,13 @@ class SettingsRequest(BaseModel):
     openclip_strong_pretrained: str = "laion2b_s32b_b79k"
     openclip_strong_threshold: float = 0.62
     openclip_strong_low_conf_only: bool = True
+    vision_multitag_threshold: float = 0.24
+    vision_multitag_max: int = 8
+    bge_subtitle_autotag: bool = True
+    face_author_threshold: float = 0.68
+    enable_perceptual_hash: bool = True
+    similarity_visual_threshold: float = 0.96
+    similarity_keep_strategy: str = "quality"
     face_providers: str = "OpenVINOExecutionProvider,CPUExecutionProvider"
     whisper_device: str = "cpu"
     whisper_model: str = "medium"
@@ -92,6 +99,10 @@ class SettingsRequest(BaseModel):
     monitor_enabled: bool = False
     monitor_dirs: str = ""
     monitor_interval_minutes: int = 10
+    monitor_workflow: str = "workflow-new-downloads"
+    vlm_api_url: str = ""
+    vlm_model: str = ""
+    vlm_translate_queries: bool = False
 
 
 def default_settings() -> dict:
@@ -132,6 +143,13 @@ def default_settings() -> dict:
         "openclip_strong_pretrained": settings.get("openclip_strong_pretrained") or os.environ.get("OPENCLIP_STRONG_PRETRAINED", "laion2b_s32b_b79k"),
         "openclip_strong_threshold": setting_int("openclip_strong_threshold_pct", "OPENCLIP_STRONG_THRESHOLD_PCT", 62, 1, 99) / 100,
         "openclip_strong_low_conf_only": (settings.get("openclip_strong_low_conf_only") or os.environ.get("OPENCLIP_STRONG_LOW_CONF_ONLY", "true")).lower() in {"1", "true", "yes", "on"},
+        "vision_multitag_threshold": setting_float("vision_multitag_threshold", "VISION_MULTITAG_THRESHOLD", 0.24, 0.10, 0.80),
+        "vision_multitag_max": setting_int("vision_multitag_max", "VISION_MULTITAG_MAX", 8, 2, 20),
+        "bge_subtitle_autotag": (settings.get("bge_subtitle_autotag") or os.environ.get("BGE_SUBTITLE_AUTOTAG", "true")).lower() in {"1", "true", "yes", "on"},
+        "face_author_threshold": setting_float("face_author_threshold", "FACE_AUTHOR_THRESHOLD", 0.68, 0.40, 0.95),
+        "enable_perceptual_hash": (settings.get("enable_perceptual_hash") or os.environ.get("ENABLE_PERCEPTUAL_HASH", "true")).lower() in {"1", "true", "yes", "on"},
+        "similarity_visual_threshold": setting_float("similarity_visual_threshold", "SIMILARITY_VISUAL_THRESHOLD", 0.96, 0.85, 0.99),
+        "similarity_keep_strategy": settings.get("similarity_keep_strategy") if settings.get("similarity_keep_strategy") in {"quality", "size"} else "quality",
         "face_providers": settings.get("face_providers") or os.environ.get("FACE_PROVIDERS", "OpenVINOExecutionProvider,CPUExecutionProvider"),
         "whisper_device": settings.get("whisper_device") or os.environ.get("WHISPER_DEVICE", "cpu"),
         "whisper_model": settings.get("whisper_model") or os.environ.get("WHISPER_MODEL", "medium"),
@@ -157,6 +175,10 @@ def default_settings() -> dict:
         "monitor_enabled": (settings.get("monitor_enabled") or os.environ.get("MONITOR_ENABLED", "false")).lower() in {"1", "true", "yes", "on"},
         "monitor_dirs": settings.get("monitor_dirs") or os.environ.get("MONITOR_DIRS", ""),
         "monitor_interval_minutes": monitor_interval_value,
+        "monitor_workflow": settings.get("monitor_workflow") if settings.get("monitor_workflow") in {"workflow-new-downloads", "workflow-ingest-ai"} else "workflow-new-downloads",
+        "vlm_api_url": settings.get("vlm_api_url") or os.environ.get("VLM_API_URL", ""),
+        "vlm_translate_queries": settings.get("vlm_translate_queries") == "true",
+        "vlm_model": settings.get("vlm_model") or os.environ.get("VLM_MODEL", ""),
         "monitor_last_signature": settings.get("monitor_last_signature", ""),
         "monitor_last_job_id": settings.get("monitor_last_job_id", ""),
         "monitor_last_checked_at": settings.get("monitor_last_checked_at", ""),
@@ -227,7 +249,11 @@ def persist_settings(req: SettingsRequest) -> dict:
         transcript_engine = "stable-faster-whisper"
     if transcript_engine == "funasr-nano":
         transcript_engine = "funasr-nano-onnx"
-    audio_tag_mode = req.audio_tag_mode if req.audio_tag_mode in {"off", "sensevoice-sample", "sensevoice-full"} else "sensevoice-sample"
+    audio_tag_mode = (
+        req.audio_tag_mode
+        if req.audio_tag_mode in {"off", "sensevoice-sample", "sensevoice-multipoint", "sensevoice-full"}
+        else "sensevoice-sample"
+    )
     sensevoice_gguf_bin = validate_sensevoice_bin(req.sensevoice_gguf_bin)
     sensevoice_gguf_model = (req.sensevoice_gguf_model or "/models/sensevoice/SenseVoiceSmall.gguf").strip()
     if sensevoice_gguf_model and not sensevoice_gguf_model.startswith("/"):
@@ -240,6 +266,29 @@ def persist_settings(req: SettingsRequest) -> dict:
         except (TypeError, ValueError):
             parsed = default
         return str(max(low, min(high, parsed)))
+
+    def clamp_float(value, default: float, low: float, high: float) -> str:
+        try:
+            parsed = float(value if value is not None else default)
+        except (TypeError, ValueError):
+            parsed = default
+        return f"{max(low, min(high, parsed)):.2f}"
+
+    vision_multitag_threshold = clamp_float(req.vision_multitag_threshold, 0.24, 0.10, 0.80)
+    vision_multitag_max = clamp_int(req.vision_multitag_max, 8, 2, 20)
+    face_author_threshold = clamp_float(req.face_author_threshold, 0.68, 0.40, 0.95)
+    similarity_visual_threshold = clamp_float(req.similarity_visual_threshold, 0.96, 0.85, 0.99)
+    similarity_keep_strategy = req.similarity_keep_strategy if req.similarity_keep_strategy in {"quality", "size"} else "quality"
+    monitor_workflow = req.monitor_workflow if req.monitor_workflow in {"workflow-new-downloads", "workflow-ingest-ai"} else "workflow-new-downloads"
+    vlm_api_url = (req.vlm_api_url or "").strip()
+    if vlm_api_url:
+        from .vlm import validate_vlm_url
+
+        try:
+            vlm_api_url = validate_vlm_url(vlm_api_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    vlm_model = (req.vlm_model or "").strip()[:120]
 
     frame_workers = clamp_int(req.frame_workers, 1, 1, 16)
     frames_per_video = clamp_int(req.frames_per_video, 3, 1, 12)
@@ -272,6 +321,13 @@ def persist_settings(req: SettingsRequest) -> dict:
         "openclip_strong_threshold": f"{openclip_strong_threshold:.2f}",
         "openclip_strong_threshold_pct": str(int(round(openclip_strong_threshold * 100))),
         "openclip_strong_low_conf_only": "true" if req.openclip_strong_low_conf_only else "false",
+        "vision_multitag_threshold": vision_multitag_threshold,
+        "vision_multitag_max": vision_multitag_max,
+        "bge_subtitle_autotag": "true" if req.bge_subtitle_autotag else "false",
+        "face_author_threshold": face_author_threshold,
+        "enable_perceptual_hash": "true" if req.enable_perceptual_hash else "false",
+        "similarity_visual_threshold": similarity_visual_threshold,
+        "similarity_keep_strategy": similarity_keep_strategy,
         "face_providers": face_providers,
         "whisper_device": whisper_device,
         "whisper_model": whisper_model,
@@ -297,5 +353,9 @@ def persist_settings(req: SettingsRequest) -> dict:
         "monitor_enabled": "true" if req.monitor_enabled else "false",
         "monitor_dirs": monitor_dirs,
         "monitor_interval_minutes": interval,
+        "monitor_workflow": monitor_workflow,
+        "vlm_api_url": vlm_api_url,
+        "vlm_translate_queries": "true" if req.vlm_translate_queries else "false",
+        "vlm_model": vlm_model,
     })
     return default_settings()

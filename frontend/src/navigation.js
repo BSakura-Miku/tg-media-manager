@@ -3,6 +3,7 @@ import { parsePageHash } from './appLogic.js';
 
 export const commands = [
   ['workflow-full-library', 'Full Library', Play, 'Run the full resumable pipeline'],
+  ['workflow-ingest-ai', 'Auto AI Ingest', Play, 'End-to-end ingest: organize, frames, faces, multi-tag, speech, similarity, semantic'],
   ['workflow-new-downloads', 'New Downloads', Play, 'Recommended: scan, analyze, classify, apply, refresh'],
   ['workflow-review-cleanup', 'Review Cleanup', Archive, 'Recommended: normalize, classify review, dedupe, refresh'],
   ['workflow-face-balanced', 'Rebuild Faces', Users, 'Recommended: full frames, face scan, balanced cluster, report, plan'],
@@ -29,6 +30,10 @@ export const commands = [
   ['vision-scan-sample', 'Vision Sample', Camera, 'Run OpenCLIP sample when CLIP image is used'],
   ['vision-scan-strong', 'Vision Strong Rescan', Camera, 'Rescan low-confidence media with the strong model'],
   ['index-vision', 'Sync Vision', Camera, 'Import vision outputs into media tags and timelines'],
+  ['retag-vision-multilabel', 'Multi-label Retag', Tags, 'Generate multi-dimensional tags from cached OpenCLIP vectors'],
+  ['match-face-authors', 'Match Face Authors', ScanFace, 'Suggest author identities by comparing face prototypes'],
+  ['vlm-tag-sample', 'VLM Open Tag Sample', Camera, 'Generate open-vocabulary tags using configured VLM API'],
+  ['vlm-tag-batch', 'VLM Open Tag Batch', Camera, 'Generate open-vocabulary captions and tags for a batch of 100 items'],
   ['train-vision-calibrator', 'Train Calibrator', Tags, 'Train lightweight tag calibrators from manual feedback'],
   ['face-scan-sample', 'Face Sample', ScanFace, 'Detect faces for a small sample'],
   ['face-cluster', 'Cluster Faces', Users, 'Group similar local face embeddings'],
@@ -80,6 +85,7 @@ export const workflowSteps = {
   'workflow-review-cleanup': ['normalize', 'keyword-classification', 'review-cleanup', 'refresh-state', 'index-metadata'],
   'workflow-face-balanced': ['extract-frames', 'face-scan', 'face-cluster', 'face-report', 'apply-face-groups'],
   'workflow-vision-plan': ['extract-frames', 'vision-scan', 'index-vision', 'apply-vision-labels'],
+  'workflow-ingest-ai': ['scan', 'filename-analysis', 'keyword-classification', 'apply-move-plan', 'refresh-state', 'index-metadata', 'metadata-backfill', 'thumbnail-repair', 'extract-frames', 'face-scan', 'face-cluster', 'face-report', 'match-face-authors', 'vision-scan', 'index-vision', 'retag-vision-multilabel', 'transcribe', 'index-similarity', 'index-semantic'],
   'workflow-full-library': ['scan', 'filename-analysis', 'keyword-classification', 'apply-move-plan', 'normalize', 'review-cleanup', 'refresh-state', 'extract-frames', 'face-scan', 'face-cluster', 'face-report', 'apply-face-groups', 'vision-scan', 'index-vision', 'apply-vision-labels', 'dedupe', 'index-metadata', 'metadata-backfill', 'index-similarity', 'transcribe', 'thumbnail-repair', 'index-semantic', 'quality-gate'],
   'workflow-transcribe-sample': ['index-metadata', 'transcribe'],
   'model-pull-recommended': ['model-download', 'model-download', 'model-download', 'model-download', 'model-download', 'model-download'],

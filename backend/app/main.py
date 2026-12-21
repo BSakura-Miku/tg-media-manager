@@ -285,7 +285,7 @@ def health() -> dict:
 
 @app.get("/api/version")
 def api_version() -> dict:
-    app_version = os.environ.get("APP_SEMVER", "2.1.0").lstrip("v") or "2.1.0"
+    app_version = os.environ.get("APP_SEMVER", "2.1.1").lstrip("v") or "2.1.1"
     build_commit = os.environ.get("APP_VERSION", "dev")
     build_time = os.environ.get("APP_BUILT_AT", "")
     return {
@@ -832,8 +832,11 @@ def monitor_once() -> dict:
     if signature == previous:
         save_settings(updates)
         return {"enabled": True, "changed": False, "message": "no changes", "signature": signature}
+    workflow = settings.get("monitor_workflow")
+    if workflow not in {"workflow-new-downloads", "workflow-ingest-ai"}:
+        workflow = "workflow-new-downloads"
     try:
-        job_id = create_job("workflow-new-downloads")
+        job_id = create_job(workflow)
     except RuntimeError as exc:
         save_settings(updates)
         return {"enabled": True, "changed": True, "queued": False, "message": str(exc), "signature": signature}

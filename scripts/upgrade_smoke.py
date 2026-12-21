@@ -21,6 +21,11 @@ with db.connect() as conn:
     conn.execute("UPDATE media_items SET sha256=?,hash8=?", (digest, digest[:8]))
     cues = json.dumps([{"start": 11, "end": 16, "text": "fixture subtitle"}])
     conn.execute("INSERT INTO media_transcripts(media_id,text,segments_json) VALUES (1, 'fixture subtitle',?)", (cues,))
+if db.SCHEMA_VERSION == 10:
+    from backend.app.subtitle_index import replace_chunks
+    with db.connect() as conn:
+        replace_chunks(conn, 1, json.loads(cues))
+    db.snapshot('fixture-v10')
 print('Initial schema', db.SCHEMA_VERSION)
 """
 
@@ -32,7 +37,7 @@ from scripts.sqlite_backup import verify_backup
 root = Path('/media')
 db.init_db()
 db.init_db()
-backup, = list(Path('/data/backups').glob('*before-v*.sqlite3'))
+backup, = list(Path('/data/backups').glob('*.sqlite3'))
 verify_backup(backup)
 with db.connect() as conn:
     import sqlite3

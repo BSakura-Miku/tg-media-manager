@@ -153,6 +153,14 @@ def api_tag_graph(
     return data
 
 
+@router.get("/api/face-author-suggestions")
+def api_face_author_suggestions(limit: int = Query(300, ge=1, le=1000)) -> list[dict]:
+    root = output_root()
+    rows = read_csv(root / "_MANIFESTS" / "face_author_suggestions.csv")
+    named = {r.get("face_group") for r in read_csv(root / "_MANIFESTS" / "face_aliases.csv") if r.get("actor_name")}
+    return [r for r in rows if r.get("face_group") not in named][:limit]
+
+
 @router.get("/api/authors")
 def api_authors() -> list[dict]:
     root = output_root()

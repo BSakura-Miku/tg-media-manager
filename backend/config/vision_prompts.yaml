@@ -1,0 +1,305 @@
+version: 1
+entries:
+  # color_palette
+  - dimension: color_palette
+    tag: 白色穿搭
+    keywords: [白色, 白衣, 白裙, 白色衣服, 穿着白色, 穿白色]
+    prompts: [woman wearing white clothing, white outfit, white dress, white shirt]
+  - dimension: color_palette
+    tag: 黑色穿搭
+    keywords: [黑色, 黑衣, 黑裙, 黑色衣服, 穿着黑色, 穿黑色]
+    prompts: [woman wearing black clothing, black outfit, black dress, dark outfit]
+  - dimension: color_palette
+    tag: 粉色穿搭
+    keywords: [粉色, 粉衣, 粉裙, 粉红, 穿粉色]
+    prompts: [woman wearing pink clothing, pink outfit, pastel pink dress]
+  - dimension: color_palette
+    tag: 红色穿搭
+    keywords: [红色, 红衣, 红裙, 穿红色]
+    prompts: [woman wearing red clothing, red outfit, red dress]
+  - dimension: color_palette
+    tag: 蓝色穿搭
+    keywords: [蓝色, 蓝衣, 蓝裙, 牛仔蓝, 穿蓝色]
+    prompts: [woman wearing blue clothing, blue outfit, denim blue outfit]
+  - dimension: color_palette
+    tag: 绿色穿搭
+    keywords: [绿色, 绿衣, 绿裙, 浅绿]
+    prompts: [woman wearing green clothing, green outfit, green dress]
+  - dimension: color_palette
+    tag: 紫色穿搭
+    keywords: [紫色, 紫衣, 淡紫, 薰衣草紫]
+    prompts: [woman wearing purple clothing, purple outfit, lavender dress]
+  - dimension: color_palette
+    tag: 浅色清新
+    keywords: [浅色, 清新, 奶油色, 米白, 淡色]
+    prompts: [soft pastel clothing, light cream outfit, airy bright aesthetic]
+  - dimension: color_palette
+    tag: 暗色调
+    keywords: [暗色, 深色, 暗黑, 酷飒]
+    prompts: [dark moody aesthetic, monochrome dark clothing]
+
+  # legwear_footwear
+  - dimension: legwear_footwear
+    tag: 堆堆袜
+    keywords: [堆堆袜, 泡泡袜, 宽松长袜, 褶皱袜]
+    prompts: [loose socks, white slouch socks, Japanese schoolgirl loose socks, scrunched crew socks]
+  - dimension: legwear_footwear
+    tag: 白丝
+    keywords: [白丝, 白色丝袜, 白色连裤袜]
+    prompts: [white stockings, white pantyhose, sheer white tights]
+  - dimension: legwear_footwear
+    tag: 黑丝
+    keywords: [黑丝, 黑色丝袜, 黑色连裤袜]
+    prompts: [black stockings, black pantyhose, sheer black tights]
+  - dimension: legwear_footwear
+    tag: 肉丝灰丝
+    keywords: [肉丝, 灰丝, 肤色丝袜, 灰色丝袜]
+    prompts: [nude sheer pantyhose, grey tights, sheer grey stockings]
+  - dimension: legwear_footwear
+    tag: 过膝袜
+    keywords: [过膝袜, 大腿袜, 长筒袜, 高筒袜]
+    prompts: [thigh high socks, over the knee socks, long socks]
+  - dimension: legwear_footwear
+    tag: 渔网袜
+    keywords: [渔网袜, 网袜, 网格丝袜]
+    prompts: [fishnet stockings, fishnet tights, mesh legwear]
+  - dimension: legwear_footwear
+    tag: 中筒短袜
+    keywords: [中筒袜, 短袜, 棉袜, 小腿袜, 白袜, 黑袜]
+    prompts: [crew socks, calf socks, cotton ankle socks]
+  - dimension: legwear_footwear
+    tag: 裸足
+    keywords: [裸足, 光脚, 赤脚, 赤足]
+    prompts: [bare feet, barefoot woman, feet without socks]
+  - dimension: legwear_footwear
+    tag: 高跟鞋
+    keywords: [高跟鞋, 高跟, 细跟鞋]
+    prompts: [high heels, stiletto shoes, woman wearing heels]
+  - dimension: legwear_footwear
+    tag: 运动鞋帆布鞋
+    keywords: [运动鞋, 帆布鞋, 小白鞋, 球鞋, 乐福鞋]
+    prompts: [sneakers, canvas shoes, loafers, casual footwear]
+
+  # clothing_style
+  - dimension: clothing_style
+    tag: JK学生
+    keywords: [jk, 学生, 校服, 学妹, 校园]
+    prompts: [Japanese school uniform, JK style uniform, pleated skirt student outfit]
+  - dimension: clothing_style
+    tag: 水手服制服
+    keywords: [水手服, 制服, 学院风]
+    prompts: [sailor uniform, Japanese sailor collar shirt, naval style school uniform]
+  - dimension: clothing_style
+    tag: 女仆装
+    keywords: [女仆, 女仆装, 围裙女仆]
+    prompts: [maid costume, French maid outfit, frilly apron dress]
+  - dimension: clothing_style
+    tag: COS角色
+    keywords: [cos, cosplay, 角色扮演, 二次元]
+    prompts: [cosplay costume, anime cosplay, game character costume]
+  - dimension: clothing_style
+    tag: 洛丽塔
+    keywords: [洛丽塔, lolita, 蕾丝蓬蓬裙]
+    prompts: [lolita fashion dress, lace ribbon puffy dress, doll style outfit]
+  - dimension: clothing_style
+    tag: 汉服古风
+    keywords: [汉服, 古风, 古装]
+    prompts: [traditional Chinese hanfu, ancient Chinese dress, flowing silk robe]
+  - dimension: clothing_style
+    tag: 旗袍
+    keywords: [旗袍, 中式裙, 盘扣]
+    prompts: [Chinese cheongsam, qipao dress, high collar slit dress]
+  - dimension: clothing_style
+    tag: 连衣裙
+    keywords: [连衣裙, 长裙, 短裙, 碎花裙, 吊带裙]
+    prompts: [woman wearing a dress, casual dress, sleeveless sundress]
+  - dimension: clothing_style
+    tag: 百褶裙
+    keywords: [百褶裙, 短百褶裙, 格子裙]
+    prompts: [pleated mini skirt, plaid pleated skirt]
+  - dimension: clothing_style
+    tag: 衬衫
+    keywords: [衬衫, 白衬衫, 衬衣]
+    prompts: [button-up shirt, white collared shirt, oversized shirt]
+  - dimension: clothing_style
+    tag: 毛衣卫衣
+    keywords: [毛衣, 针织衫, 卫衣, 帽衫, 开衫]
+    prompts: [knit sweater, oversized hoodie, cozy cardigan]
+  - dimension: clothing_style
+    tag: 死库水泳装
+    keywords: [死库水, 泳装, 泳衣, 比基尼, 竞泳]
+    prompts: [school swimsuit, one piece swimsuit, bikini swimwear]
+  - dimension: clothing_style
+    tag: 睡衣居家服
+    keywords: [睡衣, 居家服, 浴袍, 吊带睡裙]
+    prompts: [pajamas, cozy loungewear, satin nightgown, bathrobe]
+  - dimension: clothing_style
+    tag: 运动穿搭
+    keywords: [运动服, 瑜伽服, 健身穿搭, 运动背心]
+    prompts: [sportswear, activewear, yoga outfit, athletic tank top]
+  - dimension: clothing_style
+    tag: 职业OL
+    keywords: [职业装, ol, 西装, 衬衣短裙, 秘书]
+    prompts: [office lady outfit, blazer and skirt, business formal attire]
+  - dimension: clothing_style
+    tag: 蕾丝内搭
+    keywords: [蕾丝, 花边, 荷叶边]
+    prompts: [delicate lace trim clothing, frilly lace outfit]
+
+  # hair_accessories
+  - dimension: hair_accessories
+    tag: 双马尾
+    keywords: [双马尾, 扎双马尾]
+    prompts: [woman with twintails hairstyle, pigtails hair]
+  - dimension: hair_accessories
+    tag: 长发
+    keywords: [长发, 长直发, 大波浪]
+    prompts: [woman with long hair, flowing long hair]
+  - dimension: hair_accessories
+    tag: 短发
+    keywords: [短发, 波波头, bob头, 齐耳短发]
+    prompts: [woman with short hair, bob haircut]
+  - dimension: hair_accessories
+    tag: 马尾辫
+    keywords: [马尾, 高马尾, 马尾辫]
+    prompts: [woman with ponytail hairstyle, high ponytail]
+  - dimension: hair_accessories
+    tag: 眼镜
+    keywords: [眼镜, 戴眼镜, 细框眼镜, 黑框眼镜]
+    prompts: [woman wearing glasses, eyeglasses portrait]
+  - dimension: hair_accessories
+    tag: 兽耳发箍
+    keywords: [猫耳, 兔耳, 兽耳, 发箍, 头饰]
+    prompts: [cat ears headband, bunny ears accessory, animal ears headpiece]
+  - dimension: hair_accessories
+    tag: 颈环项圈
+    keywords: [颈环, 项圈, choker, 铃铛项圈]
+    prompts: [black choker necklace, collar accessory on neck]
+  - dimension: hair_accessories
+    tag: 帽子蝴蝶结
+    keywords: [帽子, 贝雷帽, 蝴蝶结, 发卡]
+    prompts: [beret hat, hair ribbon bow, hair clip accessory]
+
+  # scene_environment
+  - dimension: scene_environment
+    tag: 室内卧室
+    keywords: [卧室, 床上, 房间, 室内卧室]
+    prompts: [indoor bedroom scene, bed with pillows, cozy room interior]
+  - dimension: scene_environment
+    tag: 客厅沙发
+    keywords: [客厅, 沙发, 居家客厅]
+    prompts: [living room sofa, home couch interior]
+  - dimension: scene_environment
+    tag: 浴室洗手间
+    keywords: [浴室, 洗手间, 卫生间, 浴缸, 镜子]
+    prompts: [bathroom interior, tiled shower room, bathroom mirror]
+  - dimension: scene_environment
+    tag: 教室校园
+    keywords: [教室, 校园, 学校, 课桌, 黑板]
+    prompts: [school classroom interior, wooden desks, chalkboard background]
+  - dimension: scene_environment
+    tag: 酒店房间
+    keywords: [酒店, 宾馆, 套房]
+    prompts: [hotel room interior, warm lamp beside bed]
+  - dimension: scene_environment
+    tag: 车内
+    keywords: [车内, 车里, 副驾, 后座]
+    prompts: [inside car interior, car seat view]
+  - dimension: scene_environment
+    tag: 户外露出
+    keywords: [户外, 室外, 露出, 街拍, 街道]
+    prompts: [outdoor street scene, public outdoor photo, city sidewalk]
+  - dimension: scene_environment
+    tag: 公园自然
+    keywords: [公园, 草地, 树林, 花园, 野外]
+    prompts: [outdoor park nature scene, trees and grass, garden background]
+  - dimension: scene_environment
+    tag: 海边泳池
+    keywords: [海边, 沙滩, 泳池, 游泳池]
+    prompts: [beach ocean scene, swimming pool poolside]
+  - dimension: scene_environment
+    tag: 咖啡馆餐厅
+    keywords: [咖啡馆, 餐厅, 甜品店, 窗边座位]
+    prompts: [cafe interior, coffee shop table, restaurant seating]
+  - dimension: scene_environment
+    tag: 夜景霓虹
+    keywords: [夜景, 霓虹, 夜晚街头, 城市夜色]
+    prompts: [night city lights, neon street background, evening outdoor]
+
+  # lighting_mood
+  - dimension: lighting_mood
+    tag: 自然日光
+    keywords: [日光, 白天, 阳光, 窗光, 明亮]
+    prompts: [bright natural daylight, sunlit window lighting]
+  - dimension: lighting_mood
+    tag: 暖光柔和
+    keywords: [暖光, 柔和, 温馨, 黄光]
+    prompts: [warm soft indoor lighting, cozy golden glow]
+  - dimension: lighting_mood
+    tag: 暗光夜景
+    keywords: [暗光, 昏暗, 弱光, 深夜]
+    prompts: [dim low light photo, moody night indoor lighting]
+  - dimension: lighting_mood
+    tag: 冷调氛围
+    keywords: [冷色调, 蓝光, 清冷]
+    prompts: [cool blue toned lighting, crisp minimalist light]
+  - dimension: lighting_mood
+    tag: 逆光剪影
+    keywords: [逆光, 剪影, 轮廓光]
+    prompts: [backlit silhouette, rim light portrait]
+
+  # shooting_method
+  - dimension: shooting_method
+    tag: 镜前自拍
+    keywords: [镜前自拍, 对镜拍, 对镜自拍, 镜子自拍]
+    prompts: [mirror selfie holding smartphone, full length mirror reflection]
+  - dimension: shooting_method
+    tag: 自拍露脸
+    keywords: [自拍, 露脸, 正脸, 看镜头]
+    prompts: [front camera selfie portrait, woman looking at camera]
+  - dimension: shooting_method
+    tag: 第一视角POV
+    keywords: [第一视角, pov, 主观视角]
+    prompts: [first person point of view shot, POV perspective]
+  - dimension: shooting_method
+    tag: 特写近景
+    keywords: [特写, 近景, 局部特写]
+    prompts: [close up detail shot, macro framing]
+  - dimension: shooting_method
+    tag: 半身人像
+    keywords: [半身, 上半身, 人像]
+    prompts: [half body portrait, waist up shot]
+  - dimension: shooting_method
+    tag: 全身穿搭
+    keywords: [全身, 全身照, 穿搭展示, ootd]
+    prompts: [full body standing shot, head to toe outfit photo]
+  - dimension: shooting_method
+    tag: 背影
+    keywords: [背影, 背面, 回头]
+    prompts: [back view portrait, woman seen from behind]
+
+  # content_type
+  - dimension: content_type
+    tag: 足交足控
+    keywords: [足交, 足控, 美足, 脚部特写]
+    prompts: [feet close up, stocking feet focus, foot portrait]
+  - dimension: content_type
+    tag: 调教捆绑
+    keywords: [调教, 捆绑, 束缚, 绳缚]
+    prompts: [bondage accessories, collar restraint, rope restraint]
+  - dimension: content_type
+    tag: 道具自慰
+    keywords: [道具, 自慰, 玩具, 跳蛋]
+    prompts: [adult toy, vibrator accessory]
+  - dimension: content_type
+    tag: 日常vlog
+    keywords: [日常, vlog, 随拍, 生活记录]
+    prompts: [casual daily life vlog, candid lifestyle moment]
+  - dimension: content_type
+    tag: 舞蹈展示
+    keywords: [跳舞, 舞蹈, 宅舞, 摆拍]
+    prompts: [woman dancing pose, dynamic full body movement]
+  - dimension: content_type
+    tag: 穿搭展示
+    keywords: [穿搭, 换装, 试穿, 开箱]
+    prompts: [fashion outfit showcase, mirror outfit check]
