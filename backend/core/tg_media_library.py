@@ -1553,8 +1553,8 @@ def load_open_clip_backend(strong: bool = False):
         from PIL import Image as PILImage  # type: ignore
     except Exception as exc:
         raise RuntimeError("OpenCLIP backend unavailable. Install torch, open-clip-torch, and pillow.") from exc
-    model_name = os.environ.get("OPENCLIP_STRONG_MODEL" if strong else "OPENCLIP_MODEL", "ViT-H-14" if strong else "ViT-L-14")
-    pretrained = os.environ.get("OPENCLIP_STRONG_PRETRAINED" if strong else "OPENCLIP_PRETRAINED", "laion2b_s32b_b79k" if strong else "laion2b_s32b_b82k")
+    model_name = os.environ.get("OPENCLIP_STRONG_MODEL" if strong else "OPENCLIP_MODEL", "ViT-SO400M-14-SigLIP2-378" if strong else "ViT-L-16-SigLIP2-256")
+    pretrained = os.environ.get("OPENCLIP_STRONG_PRETRAINED" if strong else "OPENCLIP_PRETRAINED", "webli")
     model, _, preprocess = open_clip.create_model_and_transforms(model_name, pretrained=pretrained, device="cpu")
     tokenizer = open_clip.get_tokenizer(model_name)
     model.eval()
@@ -1634,7 +1634,11 @@ def vision_scan(config: Config, limit: int | None) -> None:
                 with torch.no_grad():
                     image_features = model.encode_image(image)
                     image_features /= image_features.norm(dim=-1, keepdim=True)
-                    probs = (100.0 * image_features @ text_features.T).softmax(dim=-1)[0]
+                    logits = image_features @ text_features.T
+                    if getattr(model, "logit_bias", None) is not None:
+                        probs = torch.sigmoid(logits * model.logit_scale.exp() + model.logit_bias)[0]
+                    else:
+                        probs = (100.0 * logits).softmax(dim=-1)[0]
                 top_k = min(4, len(labels))
                 scores, indices = torch.topk(probs, k=top_k)
                 vector = [round(float(x), 7) for x in image_features[0].detach().cpu().tolist()]

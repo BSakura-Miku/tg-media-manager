@@ -1,3 +1,4 @@
+import { visionCapabilities } from './appLogic.js';
 import { HelpCircle, Download, Save, HardDrive, Trash2, FolderOpen, Folder, RefreshCw, LockKeyhole } from 'lucide-react';
 import { prettyBytes } from './shared.jsx';
 import React, { useState } from 'react';
@@ -15,7 +16,8 @@ export function CapabilityCenter({ catalog, start, busy, t }) {
   const models = catalog?.models || [];
   const byId = Object.fromEntries(models.map(model => [model.id, model]));
   const ready = id => byId[id]?.status === 'ready';
-  const speechModel = ['sensevoice-small-gguf', 'faster-whisper-medium', 'faster-whisper-small', 'funasr-nano-onnx']
+  const vision = visionCapabilities(catalog);
+  const speechModel = ['sensevoice-small-gguf', 'faster-whisper-large-v3-turbo', 'faster-whisper-medium', 'faster-whisper-small', 'funasr-nano-onnx']
     .map(id => byId[id])
     .find(item => item?.status === 'ready' && Number(item?.bytes || 0) > 0) || byId['sensevoice-small-gguf'];
   const capabilityRows = [
@@ -23,10 +25,10 @@ export function CapabilityCenter({ catalog, start, busy, t }) {
     { id: 'thumbs', group: 'core', name: t.frameCache, status: 'ready', source: t.builtIn, purpose: t.capPurposeThumbs, deleteable: false, action: 'repair-thumbnails' },
     { id: 'metadata', group: 'core', name: t.metadataBackfill, status: 'ready', source: 'ffprobe / Pillow', purpose: t.capPurposeMetadata, deleteable: false, action: 'metadata-backfill' },
     { id: 'faces', group: 'downloadable', name: t.faces, status: ready('insightface-buffalo-l') ? 'ready' : 'missing', source: 'InsightFace / ArcFace', purpose: t.capPurposeFaces, model: byId['insightface-buffalo-l'], deleteable: true, action: 'workflow-face-balanced' },
-    { id: 'vision', group: 'downloadable', name: t.visionPipeline, status: ready('openclip-vit-l') ? 'ready' : 'missing', source: 'OpenCLIP / CLIP', purpose: t.capPurposeVision, model: byId['openclip-vit-l'], deleteable: true, action: 'index-semantic-vision' },
-    { id: 'speech', group: 'downloadable', name: t.transcribeWorkflow, status: ready('sensevoice-small-gguf') || ready('funasr-nano-onnx') || ready('faster-whisper-small') || ready('faster-whisper-medium') ? 'ready' : 'missing', source: 'SenseVoice / Fun-ASR / Whisper', purpose: t.capPurposeSpeech, model: speechModel, deleteable: true, action: 'transcribe' },
-    { id: 'subtitle', group: 'downloadable', name: t.subtitles, status: ready('faster-whisper-medium') || ready('faster-whisper-small') || ready('funasr-nano-onnx') || ready('sensevoice-small-gguf') ? 'ready' : 'missing', source: 'WebVTT generator', purpose: t.capPurposeSubtitle, deleteable: false, action: 'transcribe' },
-    { id: 'vectors', group: 'downloadable', name: t.semanticVectors, status: ready('bge-small-text') && ready('openclip-vit-l') ? 'ready' : ready('openclip-vit-l') ? 'partial' : 'missing', source: 'BGE + OpenCLIP', purpose: t.capPurposeVectors, model: byId['bge-small-text'], deleteable: true, action: 'index-semantic-all' },
+    { id: 'vision', group: 'downloadable', name: t.visionPipeline, status: vision.vision, source: vision.source, purpose: t.capPurposeVision, model: vision.model, deleteable: true, action: 'index-semantic-vision' },
+    { id: 'speech', group: 'downloadable', name: t.transcribeWorkflow, status: ready('sensevoice-small-gguf') || ready('funasr-nano-onnx') || ready('faster-whisper-large-v3-turbo') || ready('faster-whisper-small') || ready('faster-whisper-medium') ? 'ready' : 'missing', source: 'SenseVoice / Fun-ASR / Whisper', purpose: t.capPurposeSpeech, model: speechModel, deleteable: true, action: 'transcribe' },
+    { id: 'subtitle', group: 'downloadable', name: t.subtitles, status: ready('faster-whisper-medium') || ready('faster-whisper-large-v3-turbo') || ready('faster-whisper-small') || ready('funasr-nano-onnx') || ready('sensevoice-small-gguf') ? 'ready' : 'missing', source: 'WebVTT generator', purpose: t.capPurposeSubtitle, deleteable: false, action: 'transcribe' },
+    { id: 'vectors', group: 'downloadable', name: t.semanticVectors, status: vision.vectors, source: 'BGE + ' + vision.source, purpose: t.capPurposeVectors, model: byId['bge-small-text'], deleteable: true, action: 'index-semantic-all' },
     { id: 'vlm', group: 'downloadable', name: 'VLM', status: ready('vlm-lite') ? 'ready' : 'missing', source: 'Local VLM', purpose: t.capPurposeVlm, model: byId['vlm-lite'], deleteable: true, action: 'diagnose-search' },
   ];
   const label = status => ({ ready: t.capabilityReady, partial: t.capabilityPartial, missing: t.capabilityMissing }[status] || status);
@@ -39,6 +41,7 @@ export function CapabilityCenter({ catalog, start, busy, t }) {
             <div className="capabilityTop"><strong>{item.name}</strong><span>{label(item.status)}</span></div>
             <p><b>{t.purpose}</b> {item.purpose}</p>
             <p><b>{t.source}</b> {item.source}</p>
+            {item.id === 'vision' && vision.coverage && <p>{t.visualCoverage} {vision.coverage}</p>}
             <p><b>{t.modelSize}</b> {item.model ? prettyBytes(item.model.bytes) : t.builtIn} · {item.deleteable ? t.deleteable : t.notDeleteable}</p>
             {item.action && <button type="button" className="panelButton capabilityAction" disabled={busy} onClick={() => start(item.action)}>{t.runAction}: {t.commandNames?.[item.action] || item.action}</button>}
           </article>
@@ -152,10 +155,10 @@ export function SettingsPanel({ settings, setSettings, saveSettings, changePassw
     compute_device: 'auto',
     ffmpeg_hwaccel: 'auto',
     openvino_device: 'GPU',
-    openclip_model: 'ViT-L-14',
-    openclip_pretrained: 'laion2b_s32b_b82k',
-    openclip_strong_model: 'ViT-H-14',
-    openclip_strong_pretrained: 'laion2b_s32b_b79k',
+    openclip_model: 'ViT-L-16-SigLIP2-256',
+    openclip_pretrained: 'webli',
+    openclip_strong_model: 'ViT-SO400M-14-SigLIP2-378',
+    openclip_strong_pretrained: 'webli',
     openclip_strong_threshold: 0.62,
     openclip_strong_low_conf_only: true,
     vision_multitag_threshold: 0.24,
@@ -216,10 +219,10 @@ export function SettingsPanel({ settings, setSettings, saveSettings, changePassw
           <label><FieldLabel label="Frames per video" help={t.settingHelp?.framesPerVideo} /><input type="number" min="1" max="12" value={cfg.frames_per_video || 3} onChange={event => update('frames_per_video', event.target.value)} /></label>
           <label><FieldLabel label="Checkpoint every" help={t.settingHelp?.checkpointEvery} /><input type="number" min="10" max="1000" value={cfg.frame_checkpoint_every || 100} onChange={event => update('frame_checkpoint_every', event.target.value)} /><small>抽帧索引和任务进度的落盘频率。</small></label>
           <label><FieldLabel label={t.openvinoDevice} help={t.settingHelp?.openvinoDevice} /><select value={cfg.openvino_device || 'GPU'} onChange={event => update('openvino_device', event.target.value)}><option value="GPU">{t.gpu}</option><option value="CPU">{t.cpu}</option><option value="AUTO">{t.openvinoAuto}</option></select></label>
-          <label><FieldLabel label={t.openclipModel} help={t.settingHelp?.openclipModel} /><input value={cfg.openclip_model || 'ViT-L-14'} onChange={event => update('openclip_model', event.target.value)} placeholder="ViT-L-14" /><small>{t.openclipHint}</small></label>
-          <label><FieldLabel label={t.openclipPretrained} help={t.settingHelp?.openclipPretrained} /><input value={cfg.openclip_pretrained || 'laion2b_s32b_b82k'} onChange={event => update('openclip_pretrained', event.target.value)} placeholder="laion2b_s32b_b82k" /></label>
-          <label><FieldLabel label={t.openclipStrongModel} help={t.settingHelp?.openclipModel} /><input value={cfg.openclip_strong_model || 'ViT-H-14'} onChange={event => update('openclip_strong_model', event.target.value)} placeholder="ViT-H-14" /></label>
-          <label><FieldLabel label={t.openclipStrongPretrained} help={t.settingHelp?.openclipPretrained} /><input value={cfg.openclip_strong_pretrained || 'laion2b_s32b_b79k'} onChange={event => update('openclip_strong_pretrained', event.target.value)} placeholder="laion2b_s32b_b79k" /></label>
+          <label><FieldLabel label={t.openclipModel} help={t.settingHelp?.openclipModel} /><input value={cfg.openclip_model || 'ViT-L-16-SigLIP2-256'} onChange={event => update('openclip_model', event.target.value)} placeholder="ViT-L-16-SigLIP2-256" /><small>{t.openclipHint}</small></label>
+          <label><FieldLabel label={t.openclipPretrained} help={t.settingHelp?.openclipPretrained} /><input value={cfg.openclip_pretrained || 'webli'} onChange={event => update('openclip_pretrained', event.target.value)} placeholder="webli" /></label>
+          <label><FieldLabel label={t.openclipStrongModel} help={t.settingHelp?.openclipModel} /><input value={cfg.openclip_strong_model || 'ViT-SO400M-14-SigLIP2-378'} onChange={event => update('openclip_strong_model', event.target.value)} placeholder="ViT-SO400M-14-SigLIP2-378" /></label>
+          <label><FieldLabel label={t.openclipStrongPretrained} help={t.settingHelp?.openclipPretrained} /><input value={cfg.openclip_strong_pretrained || 'webli'} onChange={event => update('openclip_strong_pretrained', event.target.value)} placeholder="webli" /></label>
           <label><FieldLabel label={t.openclipStrongThreshold} help={t.settingHelp?.openclipStrongThreshold} /><input type="number" min="0.01" max="0.99" step="0.01" value={cfg.openclip_strong_threshold ?? 0.62} onChange={event => update('openclip_strong_threshold', event.target.value)} /></label>
           <label className="checkLine"><input type="checkbox" checked={cfg.openclip_strong_low_conf_only !== false} onChange={event => update('openclip_strong_low_conf_only', event.target.checked)} />{t.openclipStrongLowOnly}</label>
           <label><FieldLabel label={t.visionMultitagThreshold} /><input type="number" min="0.10" max="0.80" step="0.01" value={cfg.vision_multitag_threshold ?? 0.24} onChange={event => update('vision_multitag_threshold', event.target.value)} /></label>

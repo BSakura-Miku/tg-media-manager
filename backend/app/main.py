@@ -79,6 +79,7 @@ from .collections_routes import (
     router as collections_routes,
     safe_actor_name,
 )
+from .mcp_server import router as mcp_router
 from .thumbnail_tools import (
     MEDIA_THUMB_CACHE,
     THUMB_HEALTH_VERSION,
@@ -141,6 +142,7 @@ app.include_router(job_routes)
 app.include_router(library_routes)
 app.include_router(model_routes)
 app.include_router(collections_routes)
+app.include_router(mcp_router)
 
 
 def configured_cors_origins() -> list[str]:
@@ -241,7 +243,7 @@ async def optional_password_gate(request: Request, call_next):
     if not auth_enabled():
         return await call_next(request)
     path = request.url.path
-    if path.startswith("/assets") or path in {"/api/auth/login", "/api/auth/status", "/api/health", "/api/version"}:
+    if path.startswith("/assets") or path in {"/api/auth/login", "/api/auth/status", "/api/health", "/api/version", "/mcp"}:
         return await call_next(request)
     cookie = request.cookies.get("tgmm_auth", "")
     if auth_session_valid(cookie):
@@ -285,7 +287,7 @@ def health() -> dict:
 
 @app.get("/api/version")
 def api_version() -> dict:
-    app_version = os.environ.get("APP_SEMVER", "2.1.1").lstrip("v") or "2.1.1"
+    app_version = os.environ.get("APP_SEMVER", "2.2.0").lstrip("v") or "2.2.0"
     build_commit = os.environ.get("APP_VERSION", "dev")
     build_time = os.environ.get("APP_BUILT_AT", "")
     return {
@@ -435,7 +437,8 @@ def run_core_command(command: list[str], timeout: int = 120) -> subprocess.Compl
     settings = default_settings()
     import sys
     args = [sys.executable, core_script_path(), "--root", settings["media_root"], "--output-root", settings["output_root"], *command]
-    return subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    env = {k:v for k,v in os.environ.items() if k not in {"APP_SECRET","APP_PASSWORD","MCP_API_KEY"}}
+    return subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,env=env)
 
 
 def ffmpeg_hw_prefix() -> list[str]:

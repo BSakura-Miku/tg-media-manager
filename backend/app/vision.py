@@ -538,6 +538,7 @@ def retag_vision_multilabel(
     max_tags: int | None = None,
     top_k_per_dim: int = 2,
     text_encoder=None,
+    logit_params: tuple[float, float] | None = None,
     progress: ProgressCallback | None = None,
     cancel_check: CancelCheck | None = None,
 ) -> dict:
@@ -597,6 +598,9 @@ def retag_vision_multilabel(
             return text_encoder(texts, model_name)
         from .search import openclip_text_vectors_batch
 
+        from .model_manager import known_clip_labels
+        if model_name not in known_clip_labels(settings):
+            return []
         return openclip_text_vectors_batch(texts, expected_model=model_name)
 
     total = sum(len(items) for items in grouped.values())
@@ -671,6 +675,22 @@ def retag_vision_multilabel(
                     return {"ok": False, "cancelled": True, "processed": processed, "tags_assigned": tags_assigned}
                 proto_scores.append(batch_cosine_scores(pvec, blobs, dim))
 
+            is_siglip = "siglip" in model_name.lower()
+            scale: float | None = None
+            bias: float | None = None
+            if logit_params is not None:
+                scale, bias = logit_params
+            elif text_encoder is None and is_siglip:
+                from .search import openclip_logit_params
+
+                scale, bias = openclip_logit_params(model_name)
+            use_sigmoid = (scale is not None and bias is not None and
+                           math.isfinite(scale) and scale > 0 and math.isfinite(bias))
+            if is_siglip and not use_sigmoid:
+                # A probability threshold has no safe raw cosine equivalent.
+                continue
+            effective_min = min_score
+
             for idx, media_id in enumerate(media_ids):
                 if idx % 200 == 0 and cancel_check and cancel_check():
                     return {"ok": False, "cancelled": True, "processed": processed, "tags_assigned": tags_assigned}
@@ -680,8 +700,15 @@ def retag_vision_multilabel(
                 )
                 by_dim: dict[str, list[tuple[float, dict]]] = defaultdict(list)
                 for p_idx, (entry, _pvec) in enumerate(prototypes):
-                    score = proto_scores[p_idx][idx]
-                    if not math.isfinite(score) or score < min_score:
+                    raw_score = proto_scores[p_idx][idx]
+                    if not math.isfinite(raw_score):
+                        continue
+                    if use_sigmoid:
+                        logit = max(-40.0, min(40.0, raw_score * scale + bias))  # type: ignore[operator]
+                        score = 1.0 / (1.0 + math.exp(-logit))
+                    else:
+                        score = raw_score
+                    if score < effective_min:
                         continue
                     dimension = str(entry.get("dimension") or "vision")
                     by_dim[dimension].append((score, entry))
@@ -695,9 +722,12 @@ def retag_vision_multilabel(
                     if (media_id, tag) in rejected_pairs or (media_id, tag) in manual_pairs:
                         continue
                     category = str(entry.get("dimension") or category_for_tag(tag))
-                    # Calibrate cosine range (~0.20-0.40) into intuitive confidence (~0.50-0.98).
-                    conf = round(max(0.0, min(0.99, (score - 0.10) * 2.5)), 4)
-                    state = "confirmed" if score >= (min_score + 0.05) else "pending"
+                    if use_sigmoid:
+                        conf = round(max(0.0, min(0.99, score)), 4)
+                    else:
+                        # Calibrate legacy OpenCLIP cosine range (~0.20-0.40) into intuitive confidence (~0.50-0.98).
+                        conf = round(max(0.0, min(0.99, (score - 0.10) * 2.5)), 4)
+                    state = "confirmed" if score >= (effective_min + 0.05) else "pending"
                     tags_assigned += conn.execute(
                         """
                         INSERT OR IGNORE INTO media_tags (media_id, tag, category, confidence, source, state)

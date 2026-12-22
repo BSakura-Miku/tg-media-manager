@@ -96,6 +96,9 @@ ALLOWED_COMMANDS = {
         ["__quality_gate__"],
     ],
     "workflow-transcribe-sample": [["__metadata_index__"], ["__transcribe_sample__"]],
+    "model-pull-siglip2-vit-l-256": [["__model_pull__", "siglip2-vit-l-256"]],
+    "model-pull-siglip2-so400m-378": [["__model_pull__", "siglip2-so400m-378"]],
+    "model-pull-siglip2-vit-b-256": [["__model_pull__", "siglip2-vit-b-256"]],
     "model-pull-openclip-vit-l": [["__model_pull__", "openclip-vit-l"]],
     "model-pull-openclip-vit-h": [["__model_pull__", "openclip-vit-h"]],
     "model-pull-openclip-xlm-roberta-b32": [["__model_pull__", "openclip-xlm-roberta-b32"]],
@@ -103,6 +106,7 @@ ALLOWED_COMMANDS = {
     "model-pull-insightface-buffalo-l": [["__model_pull__", "insightface-buffalo-l"]],
     "model-pull-faster-whisper-small": [["__model_pull__", "faster-whisper-small"]],
     "model-pull-faster-whisper-medium": [["__model_pull__", "faster-whisper-medium"]],
+    "model-pull-faster-whisper-large-v3-turbo": [["__model_pull__", "faster-whisper-large-v3-turbo"]],
     "model-pull-funasr-nano-onnx": [["__model_pull__", "funasr-nano-onnx"]],
     "model-pull-bge-small-text": [["__model_pull__", "bge-small-text"]],
     "model-pull-sensevoice-small-gguf": [["__model_pull__", "sensevoice-small-gguf"]],
@@ -113,7 +117,7 @@ ALLOWED_COMMANDS = {
     "model-pull-deeplabv3-onnx": [["__model_pull__", "deeplabv3-onnx"]],
     "model-pull-vlm-lite": [["__model_pull__", "vlm-lite"]],
     "model-pull-recommended": [
-        ["__model_pull__", "openclip-vit-l"],
+        ["__model_pull__", "siglip2-vit-l-256"],
         ["__model_pull__", "insightface-buffalo-l"],
         ["__model_pull__", "faster-whisper-medium"],
         ["__model_pull__", "sensevoice-small-gguf"],
@@ -255,6 +259,10 @@ def normalize_job_options(command: str, options: dict | None = None) -> dict:
 
 def plan_for(command):
     steps = ALLOWED_COMMANDS[command]
+    if command == "model-pull-recommended":
+        from .model_manager import clip_label, clip_models
+        selected = clip_models().get(clip_label(get_settings()))
+        return ([["__model_pull__",selected]] if selected else []) + steps[1:]
     return [steps] if isinstance(steps[0], str) else steps
 
 
@@ -316,7 +324,7 @@ def is_cancel_requested(job_id: int) -> bool:
 
 def hardware_env(settings: dict) -> dict[str, str]:
     env = os.environ.copy()
-    for key in ("APP_SECRET", "APP_PASSWORD"):
+    for key in ("APP_SECRET", "APP_PASSWORD", "MCP_API_KEY"):
         env.pop(key, None)
     compute = (settings.get("compute_device") or os.environ.get("COMPUTE_DEVICE", "auto")).lower()
     ffmpeg = settings.get("ffmpeg_hwaccel") or os.environ.get("FFMPEG_HWACCEL", "auto")
@@ -342,15 +350,15 @@ def hardware_env(settings: dict) -> dict[str, str]:
     )
     env["FACE_PROVIDERS"] = face or "OpenVINOExecutionProvider,CPUExecutionProvider"
     env["OPENVINO_DEVICE"] = openvino or "GPU"
-    env["OPENCLIP_MODEL"] = settings.get("openclip_model") or os.environ.get("OPENCLIP_MODEL", "ViT-L-14")
+    env["OPENCLIP_MODEL"] = settings.get("openclip_model") or os.environ.get("OPENCLIP_MODEL", "ViT-L-16-SigLIP2-256")
     env["OPENCLIP_PRETRAINED"] = settings.get("openclip_pretrained") or os.environ.get(
-        "OPENCLIP_PRETRAINED", "laion2b_s32b_b82k"
+        "OPENCLIP_PRETRAINED", "webli"
     )
     env["OPENCLIP_STRONG_MODEL"] = settings.get("openclip_strong_model") or os.environ.get(
-        "OPENCLIP_STRONG_MODEL", "ViT-H-14"
+        "OPENCLIP_STRONG_MODEL", "ViT-SO400M-14-SigLIP2-378"
     )
     env["OPENCLIP_STRONG_PRETRAINED"] = settings.get("openclip_strong_pretrained") or os.environ.get(
-        "OPENCLIP_STRONG_PRETRAINED", "laion2b_s32b_b79k"
+        "OPENCLIP_STRONG_PRETRAINED", "webli"
     )
     env["OPENCLIP_STRONG_THRESHOLD"] = str(
         settings.get("openclip_strong_threshold") or os.environ.get("OPENCLIP_STRONG_THRESHOLD", "0.62")

@@ -265,3 +265,32 @@ export function nextPlaybackRate(current) {
   if (idx < 0) return 1;
   return PLAYBACK_RATES[(idx + 1) % PLAYBACK_RATES.length];
 }
+
+export function missingVisionSwitches(catalog, settings) {
+  const missing = new Set();
+  for (const [prefix, current] of [['openclip_', catalog.visual_model], ['openclip_strong_', catalog.visual_strong_model]]) {
+    const model = settings[prefix + 'model']?.trim();
+    const pretrained = settings[prefix + 'pretrained']?.trim();
+    if (!model || !pretrained) continue;
+    const label = `openclip:${model}:${pretrained}`;
+    if (label === current) continue;
+    const id = catalog.visual_encoders?.[label];
+    if (!id || !catalog.models?.some(item => item.id === id && item.status === 'ready')) missing.add(label);
+  }
+  return [...missing];
+}
+
+export function visionCapabilities(catalog) {
+  const models = catalog?.models || [];
+  const model = models.find(item => item.id === catalog?.visual_model_id);
+  const ready = model?.status === 'ready';
+  const text = models.some(item => item.id === 'bge-small-text' && item.status === 'ready');
+  const index = catalog?.visual_index;
+  return {
+    model,
+    source: model?.name || catalog?.visual_model || 'OpenCLIP',
+    vision: ready ? 'ready' : 'missing',
+    vectors: ready && text ? 'ready' : ready || text ? 'partial' : 'missing',
+    coverage: index ? (index.active + ' / ' + index.total) : '',
+  };
+}

@@ -61,10 +61,10 @@ class SettingsRequest(BaseModel):
     compute_device: str = "auto"
     ffmpeg_hwaccel: str = "auto"
     openvino_device: str = "GPU"
-    openclip_model: str = "ViT-L-14"
-    openclip_pretrained: str = "laion2b_s32b_b82k"
-    openclip_strong_model: str = "ViT-H-14"
-    openclip_strong_pretrained: str = "laion2b_s32b_b79k"
+    openclip_model: str = "ViT-L-16-SigLIP2-256"
+    openclip_pretrained: str = "webli"
+    openclip_strong_model: str = "ViT-SO400M-14-SigLIP2-378"
+    openclip_strong_pretrained: str = "webli"
     openclip_strong_threshold: float = 0.62
     openclip_strong_low_conf_only: bool = True
     vision_multitag_threshold: float = 0.24
@@ -137,10 +137,10 @@ def default_settings() -> dict:
         "compute_device": settings.get("compute_device") or os.environ.get("COMPUTE_DEVICE", "auto"),
         "ffmpeg_hwaccel": settings.get("ffmpeg_hwaccel") or os.environ.get("FFMPEG_HWACCEL", "auto"),
         "openvino_device": settings.get("openvino_device") or os.environ.get("OPENVINO_DEVICE", "GPU"),
-        "openclip_model": settings.get("openclip_model") or os.environ.get("OPENCLIP_MODEL", "ViT-L-14"),
-        "openclip_pretrained": settings.get("openclip_pretrained") or os.environ.get("OPENCLIP_PRETRAINED", "laion2b_s32b_b82k"),
-        "openclip_strong_model": settings.get("openclip_strong_model") or os.environ.get("OPENCLIP_STRONG_MODEL", "ViT-H-14"),
-        "openclip_strong_pretrained": settings.get("openclip_strong_pretrained") or os.environ.get("OPENCLIP_STRONG_PRETRAINED", "laion2b_s32b_b79k"),
+        "openclip_model": settings.get("openclip_model") or os.environ.get("OPENCLIP_MODEL", "ViT-L-16-SigLIP2-256"),
+        "openclip_pretrained": settings.get("openclip_pretrained") or os.environ.get("OPENCLIP_PRETRAINED", "webli"),
+        "openclip_strong_model": settings.get("openclip_strong_model") or os.environ.get("OPENCLIP_STRONG_MODEL", "ViT-SO400M-14-SigLIP2-378"),
+        "openclip_strong_pretrained": settings.get("openclip_strong_pretrained") or os.environ.get("OPENCLIP_STRONG_PRETRAINED", "webli"),
         "openclip_strong_threshold": setting_int("openclip_strong_threshold_pct", "OPENCLIP_STRONG_THRESHOLD_PCT", 62, 1, 99) / 100,
         "openclip_strong_low_conf_only": (settings.get("openclip_strong_low_conf_only") or os.environ.get("OPENCLIP_STRONG_LOW_CONF_ONLY", "true")).lower() in {"1", "true", "yes", "on"},
         "vision_multitag_threshold": setting_float("vision_multitag_threshold", "VISION_MULTITAG_THRESHOLD", 0.24, 0.10, 0.80),
@@ -218,10 +218,10 @@ def persist_settings(req: SettingsRequest) -> dict:
     compute_device = req.compute_device if req.compute_device in {"auto", "gpu", "cpu"} else "auto"
     ffmpeg_hwaccel = req.ffmpeg_hwaccel if req.ffmpeg_hwaccel in {"auto", "none", "vaapi", "qsv"} else "auto"
     openvino_device = req.openvino_device if req.openvino_device in {"AUTO", "GPU", "CPU"} else "GPU"
-    openclip_model = (req.openclip_model or "ViT-L-14").strip()
-    openclip_pretrained = (req.openclip_pretrained or "laion2b_s32b_b82k").strip()
-    openclip_strong_model = (req.openclip_strong_model or "ViT-H-14").strip()
-    openclip_strong_pretrained = (req.openclip_strong_pretrained or "laion2b_s32b_b79k").strip()
+    openclip_model = (req.openclip_model or "ViT-L-16-SigLIP2-256").strip()
+    openclip_pretrained = (req.openclip_pretrained or "webli").strip()
+    openclip_strong_model = (req.openclip_strong_model or "ViT-SO400M-14-SigLIP2-378").strip()
+    openclip_strong_pretrained = (req.openclip_strong_pretrained or "webli").strip()
     try:
         openclip_strong_threshold = max(0.01, min(0.99, float(req.openclip_strong_threshold or 0.62)))
     except (TypeError, ValueError):

@@ -769,11 +769,20 @@ def bge_text_vector(text: str) -> list[float]:
         return []
 
 
-def _load_openclip_text_backend() -> dict | None:
+def _parse_openclip_model_spec(expected_model: str) -> tuple[str, str]:
+    raw = (expected_model or "").strip()
+    if raw.startswith("openclip:"):
+        parts = raw.split(":", 2)
+        if len(parts) == 3 and parts[1] and parts[2]:
+            return parts[1], parts[2]
+    return "", ""
+
+
+def _load_openclip_text_backend(model_override: str = "", pretrained_override: str = "") -> dict | None:
     global _OPENCLIP_TEXT_BACKEND, _OPENCLIP_TEXT_BACKEND_KEY
     settings = get_settings()
-    model_name = settings.get("openclip_model") or os.environ.get("OPENCLIP_MODEL", "ViT-L-14")
-    pretrained = settings.get("openclip_pretrained") or os.environ.get("OPENCLIP_PRETRAINED", "laion2b_s32b_b82k")
+    model_name = model_override or settings.get("openclip_model") or os.environ.get("OPENCLIP_MODEL", "ViT-L-16-SigLIP2-256")
+    pretrained = pretrained_override or settings.get("openclip_pretrained") or os.environ.get("OPENCLIP_PRETRAINED", "webli")
     device = os.environ.get("OPENCLIP_TEXT_DEVICE", "cpu")
     key = (model_name, pretrained, device)
     if _OPENCLIP_TEXT_BACKEND is not None and _OPENCLIP_TEXT_BACKEND_KEY == key:
@@ -787,12 +796,28 @@ def _load_openclip_text_backend() -> dict | None:
 
             model, _, _ = open_clip.create_model_and_transforms(model_name, pretrained=pretrained, device=device)
             model.eval()
+            raw_scale = getattr(model, "logit_scale", None)
+            raw_bias = getattr(model, "logit_bias", None)
+            logit_scale: float | None = None
+            logit_bias: float | None = None
+            if raw_scale is not None:
+                try:
+                    logit_scale = float(math.exp(float(raw_scale.item())))
+                except Exception:
+                    logit_scale = None
+            if raw_bias is not None:
+                try:
+                    logit_bias = float(raw_bias.item())
+                except Exception:
+                    logit_bias = None
             backend = {
                 "torch": torch,
                 "model_instance": model,
                 "tokenizer": open_clip.get_tokenizer(model_name),
                 "device": device,
                 "model": f"openclip:{model_name}:{pretrained}",
+                "logit_scale": logit_scale,
+                "logit_bias": logit_bias,
             }
             _OPENCLIP_TEXT_BACKEND = backend
             _OPENCLIP_TEXT_BACKEND_KEY = key
@@ -801,8 +826,19 @@ def _load_openclip_text_backend() -> dict | None:
             return None
 
 
+def openclip_logit_params(expected_model: str = "") -> tuple[float | None, float | None]:
+    model_override, pretrained_override = _parse_openclip_model_spec(expected_model)
+    backend = _load_openclip_text_backend(model_override, pretrained_override) if model_override else _load_openclip_text_backend()
+    if backend is None:
+        return None, None
+    if expected_model and backend.get("model") != expected_model:
+        return None, None
+    return backend.get("logit_scale"), backend.get("logit_bias")
+
+
 def openclip_text_vectors_batch(texts: list[str], expected_model: str = "") -> list[list[float]]:
-    backend = _load_openclip_text_backend()
+    model_override, pretrained_override = _parse_openclip_model_spec(expected_model)
+    backend = _load_openclip_text_backend(model_override, pretrained_override) if model_override else _load_openclip_text_backend()
     if backend is None or not texts or (expected_model and expected_model != backend["model"]):
         return []
     try:
@@ -816,8 +852,9 @@ def openclip_text_vectors_batch(texts: list[str], expected_model: str = "") -> l
         return []
 
 
-def openclip_text_vector(text: str) -> tuple[list[float], str]:
-    backend = _load_openclip_text_backend()
+def openclip_text_vector(text: str, expected_model: str = "", *, allow_external_translation: bool = True) -> tuple[list[float], str]:
+    model, pretrained = _parse_openclip_model_spec(expected_model)
+    backend = _load_openclip_text_backend(model, pretrained) if model else _load_openclip_text_backend()
     if backend is None or not text.strip():
         return [], ""
     try:
@@ -829,7 +866,7 @@ def openclip_text_vector(text: str) -> tuple[list[float], str]:
             if re.search(r"[\u3040-\u30ff\u3400-\u9fff]", text):
                 from .vlm import translate_visual_query_with_llm
 
-                if get_settings().get("vlm_translate_queries") == "true":
+                if allow_external_translation and get_settings().get("vlm_translate_queries") == "true":
                     llm_prompt = translate_visual_query_with_llm(text)
             prompt_text = llm_prompt or translate_visual_query_to_english(text) or text
         torch = backend["torch"]
@@ -1168,6 +1205,7 @@ def semantic_media_search(
     intent: dict | None = None,
     fallback_q: str | None = None,
     _relax_must_on_empty: bool = False,
+    allow_external_translation: bool = True,
 ) -> dict:
     query = q.strip()
     safe_offset = max(0, int(offset or 0))
@@ -1180,7 +1218,8 @@ def semantic_media_search(
         return media_query(limit=limit, offset=safe_offset, exclude_terms=exclude_terms)
     hash_query_vector = hashed_text_vector(query)
     bge_query_vector = bge_text_vector(query)
-    clip_query_vector, clip_query_model = openclip_text_vector(query)
+    clip_queries = {}
+    unavailable = []
     rows_out = []
     clauses = ["m.missing_since IS NULL", "m.risk_state='normal'", "m.root=?"]
     params: list[object] = [str(output_root())]
@@ -1225,6 +1264,25 @@ def semantic_media_search(
     with connect() as conn:
         apply_media_exclusions(conn, clauses, exclude_terms)
         where = f"WHERE {' AND '.join(clauses)}"
+        # Encode in each indexed space once. Never compare vectors by dimension alone.
+        labels = [r[0] for r in conn.execute(
+            f"""SELECT DISTINCT e.model FROM media_items m JOIN media_embeddings e ON e.media_id=m.id
+                {where} AND e.kind='clip_image' ORDER BY e.model""", params)]
+        from .model_manager import known_clip_labels
+        allowed = known_clip_labels(get_settings())
+        for label in labels:
+            kwargs = {} if allow_external_translation else {"allow_external_translation":False}
+            if label in allowed:
+                vec, actual = openclip_text_vector(query, expected_model=label, **kwargs)
+            elif label.startswith("openclip:"):
+                unavailable.append(label)
+                continue
+            else:
+                vec, actual = openclip_text_vector(query, **kwargs)
+            if vec and (actual == label or (label=="openclip-local" and actual=="openclip:ViT-L-14:laion2b_s32b_b82k")):
+                clip_queries[label] = vec
+            else:
+                unavailable.append(label)
         cursor = conn.execute(
             f"""
             SELECT e.media_id, e.kind, e.model, e.dim, e.vector, e.text, m.*,
@@ -1244,17 +1302,18 @@ def semantic_media_search(
             batch = cursor.fetchmany(500)
             if not batch:
                 break
-            grouped: dict[tuple[str, int], list[dict]] = defaultdict(list)
+            grouped: dict[tuple[str, int, str], list[dict]] = defaultdict(list)
             for row in batch:
                 data = dict(row)
                 kind = str(data.get("kind") or "")
                 dim = int(data.get("dim") or 0)
-                grouped[(kind, dim)].append(data)
-            for (kind, dim), items in grouped.items():
+                space = data["model"] if kind == "clip_image" else ""
+                grouped[(kind, dim, space)].append(data)
+            for (kind, dim, space), items in grouped.items():
                 if kind == "bge_text":
                     query_vector = bge_query_vector
                 elif kind == "clip_image":
-                    query_vector = clip_query_vector
+                    query_vector = clip_queries.get(space)
                 else:
                     query_vector = hash_query_vector
                 if not query_vector or len(query_vector) != dim:
@@ -1263,7 +1322,7 @@ def semantic_media_search(
                 raw_scores = batch_cosine_scores(query_vector, blobs, dim)
                 weight = weights.get(kind, 1.0)
                 for data, raw_score in zip(items, raw_scores):
-                    if kind == "clip_image" and clip_query_model and data.get("model") not in {clip_query_model, "openclip-local"}:
+                    if not math.isfinite(raw_score):
                         continue
                     score = raw_score * weight
                     preferred_hits = [tag_name for tag_name in preferred_tags if intent_tag_matches(tag_name, data)]
@@ -1399,12 +1458,13 @@ def semantic_media_search(
             intent=relaxed_intent,
             fallback_q=fallback_q,
             _relax_must_on_empty=False,
+            allow_external_translation=allow_external_translation,
         )
         relaxed["relaxed_must"] = must_tags
         return relaxed
     if not all_matches:
         raw_fallback = (fallback_q if fallback_q is not None else query).strip()
-        return media_query(
+        fallback = media_query(
             q=raw_fallback,
             exclude_terms=exclude_terms,
             media_type=media_type,
@@ -1419,10 +1479,14 @@ def semantic_media_search(
             limit=limit,
             offset=safe_offset,
         )
+        if unavailable:
+            fallback["unavailable_visual_models"] = unavailable
+        return fallback
     return {
         "total": total,
         "limit": limit,
         "offset": safe_offset,
+        "unavailable_visual_models": unavailable,
         "semantic": True,
         "query": query,
         "understanding": intent or {},

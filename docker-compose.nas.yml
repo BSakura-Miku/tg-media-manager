@@ -1,5 +1,5 @@
 x-runtime: &runtime
-  image: ${TG_MEDIA_MANAGER_IMAGE:-tg-media-manager:2.1.1-amd64}
+  image: ${TG_MEDIA_MANAGER_IMAGE:-tg-media-manager:2.2.0-amd64}
   platform: linux/amd64
 
   restart: unless-stopped
@@ -77,6 +77,10 @@ services:
     environment:
       <<: *media-env
       TGMM_WORKER_MODE: "external"
+      MCP_ENABLED: ${MCP_ENABLED:-false}  # 启用后默认只读，需同时配置独立密钥
+      MCP_API_KEY: ${MCP_API_KEY:-}
+      MCP_ALLOW_JOBS: ${MCP_ALLOW_JOBS:-false}  # 仅允许指定的索引与诊断任务
+      MCP_ALLOW_WRITES: ${MCP_ALLOW_WRITES:-false}  # 标签、已保存搜索及人脸确认
       APP_PASSWORD: ${APP_PASSWORD:?Set APP_PASSWORD in the NAS compose .env file}
       APP_SECRET: ${APP_SECRET:?Set APP_SECRET in the NAS compose .env file}
       APP_LOCAL_ONLY: ${APP_LOCAL_ONLY:-false}

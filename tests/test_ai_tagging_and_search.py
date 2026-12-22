@@ -16,10 +16,12 @@ from backend.app.face_authors import match_faces_to_authors
 from backend.app.jobs import ALLOWED_COMMANDS, PIPELINE_STAGES
 from backend.app.search import (
     openclip_text_vector,
+    openclip_text_vectors_batch,
     rebuild_semantic_index,
     semantic_media_search,
     understand_search_query,
 )
+from backend.app.model_manager import MODEL_REGISTRY
 from backend.app.fulltext import enabled as fts_enabled, refresh as fts_refresh
 from backend.app.settings_store import SettingsRequest, default_settings, persist_settings
 from backend.app.similarity import _rank_key, hamming_distance_hex, rebuild_similarity_index
@@ -578,6 +580,10 @@ class TestAiTaggingAndSearch(unittest.TestCase):
             "match-face-authors",
             "vlm-tag-sample",
             "vlm-tag-batch",
+            "model-pull-siglip2-vit-l-256",
+            "model-pull-siglip2-so400m-378",
+            "model-pull-siglip2-vit-b-256",
+            "model-pull-faster-whisper-large-v3-turbo",
             "model-pull-openclip-xlm-roberta-b32",
             "model-pull-openclip-xlm-roberta-h14",
         ):
@@ -747,6 +753,80 @@ class TestAiTaggingAndSearch(unittest.TestCase):
                     "SELECT rowid FROM media_fts WHERE media_fts MATCH '\"透明雨伞\"'"
                 ).fetchall()
                 self.assertIn(media_id, [int(r["rowid"]) for r in hit])
+
+    def test_mixed_clip_models_score_separately(self):
+        models = ["openclip:ViT-L-14:laion2b_s32b_b82k", "openclip:ViT-L-16-SigLIP2-256:webli",
+                  "openclip:ViT-SO400M-14-SigLIP2-378:webli"]
+        vectors = {model:[float(i == n) for i in range(3)] for n,model in enumerate(models)}
+        for i,model in enumerate(models):
+            mid = self._insert_media(f"{i}.jpg")
+            with connect() as c:
+                c.execute("INSERT INTO media_embeddings(media_id,kind,model,dim,vector,text) VALUES (?,'clip_image',?,3,?,'')",
+                          (mid,model,pack_vector(vectors[model])))
+        def query(text,expected_model="",**kwargs):
+            label = expected_model or models[1]
+            return vectors[label],label
+        with mock.patch("backend.app.search.openclip_text_vector",side_effect=query), mock.patch("backend.app.search.bge_text_vector",return_value=[]):
+            result = semantic_media_search("waterfall")
+            self.assertEqual(result["total"],3)
+            self.assertEqual(len({row["id"] for row in result["items"]}),3)
+
+    def test_siglip_missing_logits_preserve_tags(self):
+        mid=self._insert_media("sig.jpg")
+        with connect() as c:
+            c.execute("INSERT INTO media_embeddings(media_id,kind,model,dim,vector,text) VALUES (?,'clip_image','openclip:ViT-L-16-SigLIP2-256:webli',2,?,'')",(mid,pack_vector([1.,0.])))
+            c.execute("INSERT INTO media_tags(media_id,tag,source) VALUES (?,'original','openclip-multi')",(mid,))
+        for params in (None,(float("nan"),0.),(0.,0.)):
+            result=retag_vision_multilabel(self.root,min_score=.8,text_encoder=lambda texts,_:[[.2,.96**.5]]*len(texts),logit_params=params)
+            self.assertFalse(result["ok"])
+            with connect() as c:
+                self.assertEqual([r[0] for r in c.execute("SELECT tag FROM media_tags")],["original"])
+
+    def test_siglip2_defaults_registry_and_sigmoid_scoring(self) -> None:
+        cfg = default_settings()
+        self.assertEqual(cfg["openclip_model"], "ViT-L-16-SigLIP2-256")
+        self.assertEqual(cfg["openclip_pretrained"], "webli")
+        self.assertEqual(cfg["openclip_strong_model"], "ViT-SO400M-14-SigLIP2-378")
+        self.assertEqual(cfg["openclip_strong_pretrained"], "webli")
+
+        for mid in ("siglip2-vit-l-256", "siglip2-so400m-378", "siglip2-vit-b-256", "faster-whisper-large-v3-turbo"):
+            self.assertIn(mid, MODEL_REGISTRY)
+        self.assertTrue(MODEL_REGISTRY["siglip2-vit-l-256"]["recommended"])
+        self.assertFalse(MODEL_REGISTRY["openclip-vit-l"]["recommended"])
+
+        # Verify expected_model parsing forwards model/pretrained override to loader.
+        with mock.patch("backend.app.search._load_openclip_text_backend", return_value=None) as loader_mock:
+            out = openclip_text_vectors_batch(["test"], expected_model="openclip:ViT-L-16-SigLIP2-256:webli")
+        self.assertEqual(out, [])
+        loader_mock.assert_called_once_with("ViT-L-16-SigLIP2-256", "webli")
+
+        # Verify SigLIP 2 sigmoid scoring inside retag_vision_multilabel.
+        media_id = self._insert_media("Actors/Sig/Photos/s1.jpg")
+        with connect() as conn:
+            conn.execute(
+                "INSERT INTO media_embeddings(media_id, kind, model, dim, vector, text) VALUES (?, 'clip_image', 'openclip:ViT-L-16-SigLIP2-256:webli', 4, ?, '')",
+                (media_id, pack_vector([1.0, 0.0, 0.0, 0.0])),
+            )
+
+        def sig_encoder(texts: list[str], _model: str) -> list[list[float]]:
+            return [[1.0, 0.0, 0.0, 0.0] if "white" in t.lower() else [0.0, 1.0, 0.0, 0.0] for t in texts]
+
+        # With logit_scale=100.0, logit_bias=-10.0, dot=1.0 -> sigmoid(90) ~= 1.0, dot=0.0 -> sigmoid(-10) ~= 0.0.
+        res = retag_vision_multilabel(
+            self.root,
+            min_score=0.5,
+            max_tags=6,
+            text_encoder=sig_encoder,
+            logit_params=(100.0, -10.0),
+        )
+        self.assertTrue(res["ok"])
+        self.assertGreaterEqual(res["tags_assigned"], 1)
+        with connect() as conn:
+            rows = conn.execute(
+                "SELECT tag, confidence, state FROM media_tags WHERE media_id=? AND source='openclip-multi'",
+                (media_id,),
+            ).fetchall()
+        self.assertTrue(any(float(r["confidence"]) >= 0.9 for r in rows))
 
 
 if __name__ == "__main__":

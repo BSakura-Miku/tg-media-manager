@@ -17,7 +17,7 @@ import urllib.request
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 
-from .db import get_settings
+from .db import connect, get_settings
 
 
 def model_root() -> Path:
@@ -169,6 +169,42 @@ def _stream_download(url: str, target: Path, progress_name: str, byte_limit: int
 
 
 MODEL_REGISTRY = {
+    "siglip2-vit-l-256": {
+        "name": "SigLIP 2 ViT-L-16 (256)",
+        "category": "vision",
+        "kind": "runtime-cache",
+        "description": "Default multilingual SigLIP 2 model for native Chinese/English visual tagging and retrieval.",
+        "description_zh": "默认主力 SigLIP 2 视觉模型，原生 Gemma 256k 多语言分词，免翻译直接用中文搜画面。",
+        "path": "torch",
+        "command": "openclip",
+        "model": "ViT-L-16-SigLIP2-256",
+        "pretrained": "webli",
+        "recommended": True,
+    },
+    "siglip2-so400m-378": {
+        "name": "SigLIP 2 ViT-SO400M-14 (378)",
+        "category": "vision",
+        "kind": "runtime-cache",
+        "description": "High-accuracy multilingual SigLIP 2 model for strong rescanning and fine-grained details.",
+        "description_zh": "高精度 SigLIP 2 强扫模型（替代旧 ViT-H-14），378px 分辨率，细粒度服装配饰识别更强。",
+        "path": "torch",
+        "command": "openclip",
+        "model": "ViT-SO400M-14-SigLIP2-378",
+        "pretrained": "webli",
+        "recommended": False,
+    },
+    "siglip2-vit-b-256": {
+        "name": "SigLIP 2 ViT-B-16 (256)",
+        "category": "vision",
+        "kind": "runtime-cache",
+        "description": "Fast lightweight multilingual SigLIP 2 model for lower-power NAS CPUs.",
+        "description_zh": "轻量高速 SigLIP 2 模型，原生支持中文搜图，适合低功耗 NAS。",
+        "path": "torch",
+        "command": "openclip",
+        "model": "ViT-B-16-SigLIP2-256",
+        "pretrained": "webli",
+        "recommended": False,
+    },
     "openclip-vit-l": {
         "name": "OpenCLIP ViT-L-14",
         "category": "vision",
@@ -179,7 +215,7 @@ MODEL_REGISTRY = {
         "command": "openclip",
         "model": "ViT-L-14",
         "pretrained": "laion2b_s32b_b82k",
-        "recommended": True,
+        "recommended": False,
     },
     "openclip-vit-h": {
         "name": "OpenCLIP ViT-H-14",
@@ -248,6 +284,17 @@ MODEL_REGISTRY = {
         "command": "faster-whisper",
         "model": "medium",
         "recommended": True,
+    },
+    "faster-whisper-large-v3-turbo": {
+        "name": "faster-whisper large-v3-turbo",
+        "category": "speech",
+        "kind": "runtime-cache",
+        "description": "Faster distilled Whisper large-v3 model for stronger multilingual/subtitle accuracy.",
+        "description_zh": "蒸馏加速版 Whisper large-v3-turbo，速度显著快于 large-v3，适合升级多语言字幕质量。",
+        "path": "whisper/large-v3-turbo",
+        "command": "faster-whisper",
+        "model": "large-v3-turbo",
+        "recommended": False,
     },
     "funasr-nano-onnx": {
         "name": "Fun-ASR-Nano ONNX pack",
@@ -473,15 +520,22 @@ def _runtime_cache_size(spec: dict) -> tuple[int, str]:
             ("ViT-H-14", "laion2b_s32b_b79k"): "huggingface/hub/models--laion--CLIP-ViT-H-14-laion2B-s32B-b79K",
         }
         known_dirs.update({
+            ("ViT-B-16-SigLIP2-256", "webli"):
+                "huggingface/hub/models--timm--ViT-B-16-SigLIP2-256",
+            ("ViT-L-16-SigLIP2-256", "webli"):
+                "huggingface/hub/models--timm--ViT-L-16-SigLIP2-256",
+            ("ViT-SO400M-14-SigLIP2-378", "webli"):
+                "huggingface/hub/models--timm--ViT-SO400M-14-SigLIP2-378",
             ("xlm-roberta-base-ViT-B-32", "laion5b_s13b_b90k"):
                 "huggingface/hub/models--laion--CLIP-ViT-B-32-xlm-roberta-base-laion5B-s13B-b90k",
             ("xlm-roberta-large-ViT-H-14", "frozen_laion5b_s13b_b90k"):
                 "huggingface/hub/models--laion--CLIP-ViT-H-14-frozen-xlm-roberta-large-laion5B-s13B-b90k",
         })
-        cache_dir = known_dirs.get((spec.get("model"), spec.get("pretrained")))
+        model_name = str(spec.get("model") or "")
+        cache_dir = known_dirs.get((model_name, spec.get("pretrained")))
         if cache_dir:
             size = _dir_size(root / cache_dir)
-            if size or spec.get("model", "").startswith("xlm-roberta"):
+            if size or model_name.startswith("xlm-roberta") or "siglip2" in model_name.lower():
                 return size, "OpenCLIP Hugging Face cache"
         paths = [
             root / "torch",
@@ -603,13 +657,49 @@ def _model_status(model_id: str, spec: dict, settings: dict | None = None) -> di
     }
 
 
+def clip_label(settings, strong=False):
+    prefix = "openclip_strong_" if strong else "openclip_"
+    name = settings.get(prefix+"model") or _env(prefix.upper()+"MODEL", "ViT-SO400M-14-SigLIP2-378" if strong else "ViT-L-16-SigLIP2-256")
+    pretrained = settings.get(prefix+"pretrained") or _env(prefix.upper()+"PRETRAINED","webli")
+    return f"openclip:{name}:{pretrained}"
+
+
+def clip_models():
+    return {f"openclip:{spec['model']}:{spec['pretrained']}":mid for mid,spec in MODEL_REGISTRY.items()
+            if spec.get("command")=="openclip"}
+
+
+def known_clip_labels(settings):
+    return set(clip_models()) | {clip_label(settings),clip_label(settings,True)}
+
+
 def model_catalog() -> dict:
+    from .sources import configured_roots
     root = model_root()
     settings = get_settings()
+    active = clip_label(settings)
+    registry = clip_models()
+    selected = registry.get(active)
+    models = [_model_status(mid,spec,settings=settings) for mid,spec in MODEL_REGISTRY.items()]
+    for model in models:
+        if MODEL_REGISTRY[model["id"]].get("command")=="openclip":
+            model["recommended"] = model["id"]==selected
+    with connect() as conn:
+        counts = dict(conn.execute("""SELECT e.model,count(DISTINCT e.media_id)
+            FROM media_embeddings e JOIN media_items m ON m.id=e.media_id
+            WHERE e.kind='clip_image' AND m.root=? AND m.risk_state='normal'
+            AND m.missing_since IS NULL GROUP BY e.model""",(configured_roots(settings)[1],)))
+        total = conn.execute("""SELECT count(*) FROM media_items
+            WHERE root=? AND risk_state='normal' AND missing_since IS NULL""",(configured_roots(settings)[1],)).fetchone()[0]
     return {
+        "visual_model_id": selected,
+        "visual_model": active,
+        "visual_strong_model": clip_label(settings, True),
+        "visual_encoders": registry,
+        "visual_index": {"total":total,"active":counts.get(active,0),"by_model":counts},
         "root": str(root),
         "manifest_url": _redact_url(settings.get("model_manifest_url", "").strip() or _env("MODEL_MANIFEST_URL")),
-        "models": [_model_status(model_id, spec, settings=settings) for model_id, spec in MODEL_REGISTRY.items()],
+        "models": models,
     }
 
 

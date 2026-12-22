@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
+  visionCapabilities,
+  missingVisionSwitches,
   DEFAULT_MEDIA_FILTERS,
   PLAYBACK_RATES,
   addRecentSearch,
@@ -250,5 +252,32 @@ describe('viewer navigation, seek helpers, and diagnostics buckets', () => {
     expect(nextPlaybackRate(1)).toBe(1.25);
     expect(nextPlaybackRate(PLAYBACK_RATES[PLAYBACK_RATES.length - 1])).toBe(PLAYBACK_RATES[0]);
     expect(nextPlaybackRate(99)).toBe(1);
+  });
+});
+
+describe('vision capability status', () => {
+  it('warns only for changed encoders without ready weights', () => {
+    const catalog = { visual_model: 'openclip:old:a', visual_encoders: { 'openclip:new:b': 'next' },
+      models: [{ id: 'next', status: 'ready' }] };
+    const settings = { openclip_model: 'old', openclip_pretrained: 'a' };
+    expect(missingVisionSwitches(catalog, settings)).toEqual([]);
+    settings.openclip_model = 'new';
+    expect(missingVisionSwitches(catalog, settings)).toEqual(['openclip:new:a']);
+    settings.openclip_pretrained = 'b';
+    expect(missingVisionSwitches(catalog, settings)).toEqual([]);
+    settings.openclip_strong_model = 'custom';
+    settings.openclip_strong_pretrained = 'x';
+    expect(missingVisionSwitches(catalog, settings)).toEqual(['openclip:custom:x']);
+  });
+  it('reflects the selected encoder and index coverage instead of any installed model', () => {
+    const old = { id: 'openclip-vit-l', status: 'ready' };
+    const current = { id: 'siglip2-vit-l-256', status: 'missing', name: 'SigLIP 2' };
+    const catalog = { models: [old, current, { id: 'bge-small-text', status: 'ready' }],
+      visual_model_id: current.id, visual_index: { active: 3, total: 10 } };
+    expect(visionCapabilities(catalog)).toMatchObject({ vision: 'missing', vectors: 'partial', coverage: '3 / 10' });
+    current.status = 'ready';
+    expect(visionCapabilities(catalog)).toMatchObject({ model: current, vision: 'ready', vectors: 'ready' });
+    catalog.visual_model_id = old.id;
+    expect(visionCapabilities(catalog).model).toBe(old);
   });
 });

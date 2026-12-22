@@ -1,7 +1,7 @@
 import { Recovery } from './Recovery.jsx';
 import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { pageFromLocation, navPages, navGroups, commands } from './navigation.js';
-import { DEFAULT_MEDIA_FILTERS, pageHash, appendUniqueMediaItems } from './appLogic.js';
+import { DEFAULT_MEDIA_FILTERS, pageHash, appendUniqueMediaItems, missingVisionSwitches } from './appLogic.js';
 import { i18n } from './i18n.js';
 import { isAbortError, api } from './api.js';
 import { MEDIA_PAGE_SIZE, compactSearchParams } from './config.js';
@@ -55,6 +55,7 @@ export function App() {
   const modelDraftDirtyRef = useRef(false);
   const manifestDraftDirtyRef = useRef(false);
   const settingsDirtyRef = useRef(false);
+  const savedSettingsRef = useRef(null);
   const requestControllersRef = useRef(new Map());
   const requestSequenceRef = useRef(new Map());
   const [auth, setAuth] = useState({ enabled: false, authenticated: false, local_only: true, checking: true });
@@ -148,6 +149,7 @@ export function App() {
     if (settingsDirtyRef.current && !force) return Promise.resolve(null);
     return runLatestRequest('settings', signal => api('/api/settings', { signal }), data => {
       if (settingsDirtyRef.current && !force) return;
+      savedSettingsRef.current = data;
       setSettings(data);
       setBrowsePath(data?.media_root || '/media');
     });
@@ -557,7 +559,13 @@ export function App() {
     setError('');
     setMessage('');
     try {
+      const encoders = ['openclip_model', 'openclip_pretrained', 'openclip_strong_model', 'openclip_strong_pretrained'];
+      if (encoders.some(key => next[key] !== savedSettingsRef.current?.[key])) {
+        const missing = missingVisionSwitches(await api('/api/models'), next);
+        if (missing.length && !window.confirm([t.missingVisionSwitch, ...missing].join('\n'))) return;
+      }
       const saved = await api('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(next) });
+      savedSettingsRef.current = saved;
       setSettings(saved);
       settingsDirtyRef.current = false;
       setLanguage(saved.language || language);

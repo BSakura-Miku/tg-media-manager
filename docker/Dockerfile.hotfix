@@ -6,7 +6,7 @@ COPY scripts/sqlite_backup.py /app/scripts/sqlite_backup.py
 COPY frontend/dist/ /app/frontend/dist/
 
 ARG APP_VERSION=dev
-ARG APP_SEMVER=2.1.1
+ARG APP_SEMVER=2.2.0
 ARG APP_IMAGE=tg-media-manager
 ARG APP_BUILT_AT=
 ENV APP_VERSION=$APP_VERSION
