@@ -287,7 +287,7 @@ def health() -> dict:
 
 @app.get("/api/version")
 def api_version() -> dict:
-    app_version = os.environ.get("APP_SEMVER", "2.2.0").lstrip("v") or "2.2.0"
+    app_version = os.environ.get("APP_SEMVER", "2.2.1").lstrip("v") or "2.2.1"
     build_commit = os.environ.get("APP_VERSION", "dev")
     build_time = os.environ.get("APP_BUILT_AT", "")
     return {
@@ -1230,7 +1230,7 @@ def api_media_contact_sheet_rebuild(media_id: int) -> dict:
     root = Path(detail.get("root") or output_root()).resolve()
     path = Path(detail["path"]).resolve()
     try:
-        from backend.core.tg_media_library import Config, extract_one_media_frame_job, frame_cache_dir, media_cache_key
+        from backend.core.tg_media_library import FRAME_COLUMNS, Config, extract_one_media_frame_job, frame_cache_dir, media_cache_key
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Frame tools unavailable: {exc}") from exc
 
@@ -1262,7 +1262,7 @@ def api_media_contact_sheet_rebuild(media_id: int) -> dict:
     rows.append(row)
     import tempfile
 
-    fieldnames = ["media_path", "cache_key", "kind", "frames", "frame_times", "contact_sheet", "error"]
+    fieldnames = FRAME_COLUMNS
     temp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(

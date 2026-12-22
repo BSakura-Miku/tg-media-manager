@@ -103,6 +103,44 @@ class TestAiTaggingAndSearch(unittest.TestCase):
             )
             return int(cur.lastrowid)
 
+    def test_mp4_recovery_tag_is_searchable_idempotent_and_scoped(self):
+        from backend.app.catalog import media_query
+        from backend.app.vision import import_vision_outputs
+
+        mid = self._insert_media("broken.mp4", media_type="video")
+        self._insert_media("normal.mp4", media_type="video")
+        manifests = self.root / "_MANIFESTS"
+        manifests.mkdir(exist_ok=True)
+        index = manifests / "frame_index.csv"
+        index.write_text("media_path,frames,recovery\nbroken.mp4,recovered_123.jpg,mp4_avc\n"
+                         "normal.mp4,frame_01.jpg,\n", encoding="utf-8")
+        for _ in range(2):
+            import_vision_outputs(self.root)
+            self.assertEqual([i["id"] for i in media_query(tag="视频损坏")["items"]], [mid])
+        fts_refresh()
+        self.assertEqual(media_query(q="视频损坏")["total"], 1)
+        with connect() as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM media_tags WHERE source='media-health'").fetchone()[0], 1)
+            c.execute("INSERT INTO media_tags (media_id,tag,source) VALUES (?, '视频损坏', 'manual')", (mid,))
+        index.write_text("media_path,frames,recovery\nbroken.mp4,frame_01.jpg,\n", encoding="utf-8")
+        import_vision_outputs(self.root)
+        with connect() as c:
+            self.assertEqual([r[0] for r in c.execute("SELECT source FROM media_tags WHERE media_id=?", (mid,))], ["manual"])
+
+    def test_damage_marker_respects_rejection_and_failed_retry(self):
+        from backend.app.vision import sync_recovery_tag
+
+        mid = self._insert_media("broken.mp4", media_type="video")
+        with connect() as c:
+            row = {"frames": "recovered_123.jpg", "recovery": "mp4_avc"}
+            sync_recovery_tag(c, mid, row)
+            sync_recovery_tag(c, mid, {"frames": "", "recovery": "", "error": "no_frames"})
+            sync_recovery_tag(c, mid, {"frames": "legacy.jpg"})
+            self.assertEqual(c.execute("SELECT state FROM media_tags WHERE media_id=?", (mid,)).fetchone()[0], "confirmed")
+            c.execute("UPDATE media_tags SET state='rejected' WHERE media_id=?", (mid,))
+            sync_recovery_tag(c, mid, row)
+            self.assertEqual([r[0] for r in c.execute("SELECT state FROM media_tags WHERE media_id=?", (mid,))], ["rejected"])
+
     def test_caption_search_before_and_after_fts_refresh(self):
         from backend.app.catalog import media_query
         mid = self._insert_media("photo.jpg")

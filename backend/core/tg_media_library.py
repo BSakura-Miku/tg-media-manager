@@ -1347,6 +1347,12 @@ def extract_video_frames(src: Path, out_dir: Path, frames: int) -> tuple[list[Pa
         if run_ffmpeg_with_fallback(base_cmd, out, 30):
             outputs.append(out)
             times.append(float(ss))
+    if not outputs and not cancel_requested():
+        from backend.core.mp4_recovery import recover_frames
+
+        recovered = recover_frames(src, out_dir, cancel_requested)
+        times = [stamp for stamp, _ in recovered]
+        outputs = [frame for _, frame in recovered]
     sheet = make_contact_sheet(outputs, out_dir / "contact_sheet.jpg")
     return outputs, sheet, times
 
@@ -1385,6 +1391,9 @@ def extract_image_thumb(src: Path, out_dir: Path) -> list[Path]:
     return [out] if valid_cache_file(out) else []
 
 
+FRAME_COLUMNS = ["media_path", "cache_key", "kind", "frames", "frame_times", "contact_sheet", "error", "recovery"]
+
+
 def write_frame_index(config: Config, rows: list[dict]) -> None:
     out = config.manifests / "frame_index.csv"
     existing_rows = dict_rows_from_csv(out) if out.exists() else []
@@ -1396,10 +1405,18 @@ def write_frame_index(config: Config, rows: list[dict]) -> None:
     merged.update({row.get("media_path", ""): row for row in rows if row.get("media_path")})
     tmp = out.with_suffix(".csv.tmp")
     with tmp.open("w", newline="", encoding="utf-8-sig") as handle:
-        writer = csv.DictWriter(handle, fieldnames=["media_path", "cache_key", "kind", "frames", "frame_times", "contact_sheet", "error"])
+        writer = csv.DictWriter(handle, fieldnames=FRAME_COLUMNS)
         writer.writeheader()
         writer.writerows(merged[key] for key in sorted(merged))
     tmp.replace(out)
+    # Retain failures outside the current batch. Drop successful retries.
+    error_out = config.manifests / "frame_errors.csv"
+    error_tmp = error_out.with_suffix(".csv.tmp")
+    with error_tmp.open("w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.DictWriter(handle, fieldnames=FRAME_COLUMNS)
+        writer.writeheader()
+        writer.writerows(row for row in merged.values() if row.get("error"))
+    error_tmp.replace(error_out)
 
 
 def extract_one_media_frame_job(config: Config, path: Path, frames: int) -> dict:
@@ -1428,6 +1445,7 @@ def extract_one_media_frame_job(config: Config, path: Path, frames: int) -> dict
         "frame_times": "|".join(f"{item:.3f}" for item in frame_times),
         "contact_sheet": str(contact_sheet.relative_to(config.library_root)) if contact_sheet else "",
         "error": error,
+        "recovery": "mp4_avc" if outputs and outputs[0].name.startswith("recovered_") else "",
     }
 
 
@@ -1501,12 +1519,6 @@ def extract_frames(config: Config, limit: int | None, frames: int, workers: int,
         if not fast_cancel:
             executor.shutdown(wait=True, cancel_futures=False)
     write_frame_index(config, rows)
-    if errors:
-        error_out = config.manifests / "frame_errors.csv"
-        with error_out.open("w", newline="", encoding="utf-8-sig") as handle:
-            writer = csv.DictWriter(handle, fieldnames=["media_path", "cache_key", "kind", "frames", "frame_times", "contact_sheet", "error"])
-            writer.writeheader()
-            writer.writerows(errors)
     print(f"frame_index {len(rows)} rows")
     if errors:
         print(f"frame_errors {len(errors)} rows", flush=True)

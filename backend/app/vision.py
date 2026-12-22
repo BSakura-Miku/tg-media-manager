@@ -18,6 +18,26 @@ from .sources import (
 from .vectors import pack_vector
 
 
+def sync_recovery_tag(conn, media_id: int, row: dict) -> None:
+    """Only a successful extraction can set or supersede a damage marker."""
+    if not row.get("frames") or row.get("error") or "recovery" not in row:
+        return
+    if row.get("recovery") == "mp4_avc":
+        conn.execute(
+            """INSERT OR IGNORE INTO media_tags (media_id, tag, category, source, state)
+               SELECT ?, '视频损坏', 'system', 'media-health', 'confirmed'
+               WHERE NOT EXISTS (SELECT 1 FROM media_tags WHERE media_id=? AND tag='视频损坏'
+                                 AND (state='rejected' OR source='manual'))
+                 AND NOT EXISTS (SELECT 1 FROM tag_feedback WHERE media_id=? AND tag='视频损坏' AND verdict<0)""",
+            (media_id, media_id, media_id),
+        )
+    elif row.get("recovery") == "":
+        conn.execute(
+            """DELETE FROM media_tags WHERE media_id=? AND source='media-health'
+               AND tag='视频损坏' AND state='confirmed'""", (media_id,)
+        )
+
+
 def import_vision_outputs(
     root: Path | None = None, progress: ProgressCallback | None = None, cancel_check: CancelCheck | None = None
 ) -> dict:
@@ -146,6 +166,7 @@ def import_vision_outputs(
                 except Exception:
                     confidence = 0.0
                 if media["media_type"] == "video":
+                    sync_recovery_tag(conn, media_id, row)
                     raw_times = [item for item in (row.get("frame_times") or "").split("|") if item]
                     for idx, frame in enumerate(frame_paths):
                         try:
