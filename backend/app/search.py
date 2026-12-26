@@ -1283,33 +1283,40 @@ def semantic_media_search(
                 clip_queries[label] = vec
             else:
                 unavailable.append(label)
-        cursor = conn.execute(
-            f"""
-            SELECT e.media_id, e.kind, e.model, e.dim, e.vector, e.text, m.*,
-                   (SELECT GROUP_CONCAT(t.tag, ',') FROM media_tags t WHERE t.media_id=m.id AND t.state != 'rejected') AS tags
-            FROM media_items m
-            JOIN media_embeddings e ON e.media_id=m.id
-            {where} AND e.kind IN ('text', 'subtitle', 'tag', 'bge_text', 'clip_image')
-            ORDER BY m.id DESC, e.kind
-            """,
-            params,
-        )
-        scores: dict[int, tuple[float, dict, list[str]]] = {}
+        minimum_score = float(os.environ.get("SEMANTIC_SEARCH_MIN_SCORE", "0.16"))
         weights = {"bge_text": 1.15, "text": 1.0, "subtitle": 0.9, "tag": 1.05, "clip_image": 1.25}
         preferred_tags = [str(item).strip() for item in ((intent or {}).get("prefer") or []) if str(item).strip()]
         must_tags = [str(item).strip() for item in ((intent or {}).get("must") or []) if str(item).strip()]
+        base_bonus = (0.08 if tag else 0.0) + (0.05 if author else 0.0)
+        max_intent_bonus = (0.28 if preferred_tags else 0.0) + (0.36 if must_tags else 0.0)
+
+        # Pass 1: lightweight vector scan (no m.*, no e.text, no correlated GROUP_CONCAT, no ORDER BY).
+        cursor = conn.execute(
+            f"""
+            SELECT e.media_id, e.kind, e.model, e.dim, e.vector
+            FROM media_items m
+            JOIN media_embeddings e ON e.media_id=m.id
+            {where} AND e.kind IN ('text', 'subtitle', 'tag', 'bge_text', 'clip_image')
+            """,
+            params,
+        )
+        best_vec: dict[int, tuple[float, str, str, int]] = {}
         while True:
-            batch = cursor.fetchmany(500)
+            batch = cursor.fetchmany(2000)
             if not batch:
                 break
-            grouped: dict[tuple[str, int, str], list[dict]] = defaultdict(list)
+            grouped: dict[tuple[str, int, str], tuple[list[int], list[object]]] = defaultdict(lambda: ([], []))
             for row in batch:
-                data = dict(row)
-                kind = str(data.get("kind") or "")
-                dim = int(data.get("dim") or 0)
-                space = data["model"] if kind == "clip_image" else ""
-                grouped[(kind, dim, space)].append(data)
-            for (kind, dim, space), items in grouped.items():
+                mid = int(row[0])
+                kind = str(row[1] or "")
+                model_name = str(row[2] or "")
+                dim = int(row[3] or 0)
+                vec_blob = row[4]
+                space = model_name if kind == "clip_image" else ""
+                mids, blobs = grouped[(kind, dim, space)]
+                mids.append(mid)
+                blobs.append(vec_blob)
+            for (kind, dim, space), (mids, blobs) in grouped.items():
                 if kind == "bge_text":
                     query_vector = bge_query_vector
                 elif kind == "clip_image":
@@ -1318,34 +1325,18 @@ def semantic_media_search(
                     query_vector = hash_query_vector
                 if not query_vector or len(query_vector) != dim:
                     continue
-                blobs = [item.pop("vector", None) for item in items]
-                raw_scores = batch_cosine_scores(query_vector, blobs, dim)
+                raw_scores = batch_cosine_scores(query_vector, blobs, dim)  # type: ignore[arg-type]
                 weight = weights.get(kind, 1.0)
-                for data, raw_score in zip(items, raw_scores):
+                for mid, raw_score in zip(mids, raw_scores):
                     if not math.isfinite(raw_score):
                         continue
-                    score = raw_score * weight
-                    preferred_hits = [tag_name for tag_name in preferred_tags if intent_tag_matches(tag_name, data)]
-                    must_hits = [tag_name for tag_name in must_tags if intent_tag_matches(tag_name, data)]
-                    if must_tags and len(must_hits) != len(must_tags):
+                    base_score = raw_score * weight + base_bonus
+                    if base_score + max_intent_bonus < minimum_score:
                         continue
-                    if preferred_hits:
-                        score += min(0.28, 0.07 * len(preferred_hits))
-                    if must_hits:
-                        score += min(0.36, 0.12 * len(must_hits))
-                    if tag:
-                        score += 0.08
-                    if author:
-                        score += 0.05
-                    media_id = int(data["media_id"])
-                    reasons = semantic_match_reasons(data, query, score, kind)
-                    if preferred_hits:
-                        reasons.append("AI意图命中: " + ",".join(preferred_hits[:3]))
-                    if must_hits:
-                        reasons.append("强意图命中: " + ",".join(must_hits[:3]))
-                    if score > scores.get(media_id, (-2.0, {}, []))[0]:
-                        scores[media_id] = (score, data, reasons[:5])
-        minimum_score = float(os.environ.get("SEMANTIC_SEARCH_MIN_SCORE", "0.16"))
+                    prev = best_vec.get(mid)
+                    if prev is None or base_score > prev[0]:
+                        best_vec[mid] = (base_score, kind, space, dim)
+
         chunk_matches: dict[int, tuple[float, dict]] = {}
         try:
             chunk_cursor = conn.execute(
@@ -1386,60 +1377,159 @@ def semantic_media_search(
                             )
         except Exception:
             chunk_matches = {}
-        if chunk_matches:
-            missing_ids = [mid for mid in chunk_matches if mid not in scores]
-            if missing_ids:
-                for start_idx in range(0, len(missing_ids), 200):
-                    id_slice = missing_ids[start_idx : start_idx + 200]
-                    placeholders = ",".join("?" for _ in id_slice)
-                    for row in conn.execute(
-                        f"""
-                        SELECT m.*,
-                               (SELECT GROUP_CONCAT(t.tag, ',') FROM media_tags t WHERE t.media_id=m.id AND t.state != 'rejected') AS tags
-                        FROM media_items m
-                        {where} AND m.id IN ({placeholders})
-                        """,
-                        [*params, *id_slice],
-                    ).fetchall():
-                        mdata = dict(row)
-                        mid = int(mdata["id"])
-                        cscore, cmeta = chunk_matches[mid]
-                        preferred_hits = [tag_name for tag_name in preferred_tags if intent_tag_matches(tag_name, mdata)]
-                        must_hits = [tag_name for tag_name in must_tags if intent_tag_matches(tag_name, mdata)]
-                        if must_tags and len(must_hits) != len(must_tags):
-                            continue
-                        total_score = cscore + (min(0.28, 0.07 * len(preferred_hits)) if preferred_hits else 0.0) + (min(0.36, 0.12 * len(must_hits)) if must_hits else 0.0)
-                        if tag:
-                            total_score += 0.08
-                        if author:
-                            total_score += 0.05
-                        mdata["matched_timestamp"] = cmeta
-                        reasons = [f"字幕命中 {_format_cue_mmss(cmeta['start_seconds'])}"]
-                        if preferred_hits:
-                            reasons.append("AI意图命中: " + ",".join(preferred_hits[:3]))
-                        scores[mid] = (total_score, mdata, reasons[:5])
-            for mid, (cscore, cmeta) in chunk_matches.items():
-                if mid not in scores:
-                    continue
-                old_score, old_data, old_reasons = scores[mid]
-                if "matched_timestamp" in old_data:
-                    continue
-                new_score = max(old_score, cscore)
-                old_data["matched_timestamp"] = cmeta
-                cue_reason = f"字幕命中 {_format_cue_mmss(cmeta['start_seconds'])}"
-                if cue_reason not in old_reasons:
-                    old_reasons = [*old_reasons[:4], cue_reason]
-                scores[mid] = (new_score, old_data, old_reasons)
+
+        def _hydrate_media(
+            ids: list[int],
+        ) -> tuple[dict[int, dict], dict[int, str], dict[int, dict[str, str]]]:
+            media_map: dict[int, dict] = {}
+            tags_map: dict[int, str] = {}
+            texts_map: dict[int, dict[str, str]] = defaultdict(dict)
+            for start_idx in range(0, len(ids), 400):
+                id_slice = ids[start_idx : start_idx + 400]
+                placeholders = ",".join("?" for _ in id_slice)
+                for mrow in conn.execute(
+                    f"SELECT * FROM media_items WHERE id IN ({placeholders})",
+                    id_slice,
+                ).fetchall():
+                    mdata = dict(mrow)
+                    media_map[int(mdata["id"])] = mdata
+                for trow in conn.execute(
+                    f"""
+                    SELECT media_id, GROUP_CONCAT(tag, ',') AS tags
+                    FROM media_tags
+                    WHERE media_id IN ({placeholders}) AND state != 'rejected'
+                    GROUP BY media_id
+                    """,
+                    id_slice,
+                ).fetchall():
+                    tags_map[int(trow["media_id"])] = str(trow["tags"] or "")
+                for erow in conn.execute(
+                    f"""
+                    SELECT media_id, kind, text
+                    FROM media_embeddings
+                    WHERE media_id IN ({placeholders}) AND text != ''
+                    """,
+                    id_slice,
+                ).fetchall():
+                    emid = int(erow["media_id"])
+                    ekind = str(erow["kind"] or "")
+                    etext = str(erow["text"] or "")
+                    if etext and ekind not in texts_map[emid]:
+                        texts_map[emid][ekind] = etext
+            return media_map, tags_map, texts_map
+
+        # Pass 2: selective hydration.
         all_matches: list[dict] = []
-        for score, data, reasons in sorted(scores.values(), key=lambda item: item[0], reverse=True):
-            if score < minimum_score:
-                continue
-            data["semantic_score"] = round(score, 6)
-            data["match_reasons"] = reasons
-            all_matches.append(data)
-        total = len(all_matches)
-        rows_out = all_matches[safe_offset : safe_offset + limit]
-    if not all_matches and must_tags and _relax_must_on_empty:
+        if not must_tags and not preferred_tags:
+            # Fast path: rank purely by vector/chunk score and hydrate ONLY the requested page slice.
+            ranked: list[tuple[float, int, str, str, int, dict | None]] = []
+            for mid in set(best_vec) | set(chunk_matches):
+                vec_info = best_vec.get(mid)
+                chunk_info = chunk_matches.get(mid)
+                vec_score = vec_info[0] if vec_info else -2.0
+                chunk_score = (chunk_info[0] + base_bonus) if chunk_info else -2.0
+                final_score = max(vec_score, chunk_score)
+                if final_score < minimum_score:
+                    continue
+                kind = vec_info[1] if vec_info else ""
+                space = vec_info[2] if vec_info else ""
+                dim = vec_info[3] if vec_info else 0
+                cmeta = chunk_info[1] if chunk_info else None
+                ranked.append((final_score, mid, kind, space, dim, cmeta))
+            ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            total = len(ranked)
+            page = ranked[safe_offset : safe_offset + limit]
+            page_ids = [item[1] for item in page]
+            media_map, tags_map, texts_map = _hydrate_media(page_ids) if page_ids else ({}, {}, {})
+            rows_out = []
+            for final_score, mid, kind, space, dim, cmeta in page:
+                mdata = media_map.get(mid)
+                if mdata is None:
+                    continue
+                mdata["media_id"] = mid
+                mdata["kind"] = kind
+                mdata["model"] = space
+                mdata["dim"] = dim
+                mdata["tags"] = tags_map.get(mid)
+                em_texts = texts_map.get(mid) or {}
+                mdata["text"] = (
+                    em_texts.get(kind)
+                    or em_texts.get("bge_text")
+                    or em_texts.get("text")
+                    or ""
+                )
+                if kind:
+                    reasons = semantic_match_reasons(mdata, query, final_score, kind)
+                else:
+                    reasons = []
+                if cmeta is not None:
+                    mdata["matched_timestamp"] = cmeta
+                    cue_reason = f"字幕命中 {_format_cue_mmss(cmeta['start_seconds'])}"
+                    if cue_reason not in reasons:
+                        reasons = [*reasons[:4], cue_reason]
+                mdata["semantic_score"] = round(final_score, 6)
+                mdata["match_reasons"] = reasons[:5]
+                rows_out.append(mdata)
+            if total > 0:
+                all_matches = rows_out
+        else:
+            candidate_ids = sorted(set(best_vec) | set(chunk_matches))
+            media_map, tags_map, texts_map = _hydrate_media(candidate_ids) if candidate_ids else ({}, {}, {})
+            scored_items: list[tuple[float, int, dict, list[str]]] = []
+            for mid in candidate_ids:
+                mdata = media_map.get(mid)
+                if mdata is None:
+                    continue
+                vec_info = best_vec.get(mid)
+                chunk_info = chunk_matches.get(mid)
+                kind = vec_info[1] if vec_info else ""
+                space = vec_info[2] if vec_info else ""
+                dim = vec_info[3] if vec_info else 0
+                mdata["media_id"] = mid
+                mdata["kind"] = kind
+                mdata["model"] = space
+                mdata["dim"] = dim
+                mdata["tags"] = tags_map.get(mid)
+                em_texts = texts_map.get(mid) or {}
+                win_text = em_texts.get(kind) or ""
+                fallback_text = em_texts.get("bge_text") or em_texts.get("text") or ""
+                mdata["text"] = " ".join(part for part in (win_text, fallback_text if fallback_text != win_text else "") if part)
+
+                preferred_hits = [tag_name for tag_name in preferred_tags if intent_tag_matches(tag_name, mdata)]
+                must_hits = [tag_name for tag_name in must_tags if intent_tag_matches(tag_name, mdata)]
+                if must_tags and len(must_hits) != len(must_tags):
+                    continue
+                intent_bonus = (min(0.28, 0.07 * len(preferred_hits)) if preferred_hits else 0.0) + (
+                    min(0.36, 0.12 * len(must_hits)) if must_hits else 0.0
+                )
+                vec_score = (vec_info[0] + intent_bonus) if vec_info else -2.0
+                chunk_score = (chunk_info[0] + base_bonus + intent_bonus) if chunk_info else -2.0
+                final_score = max(vec_score, chunk_score)
+                if final_score < minimum_score:
+                    continue
+                if kind:
+                    reasons = semantic_match_reasons(mdata, query, final_score, kind)
+                else:
+                    reasons = []
+                if preferred_hits:
+                    reasons.append("AI意图命中: " + ",".join(preferred_hits[:3]))
+                if must_hits:
+                    reasons.append("强意图命中: " + ",".join(must_hits[:3]))
+                if chunk_info is not None:
+                    mdata["matched_timestamp"] = chunk_info[1]
+                    cue_reason = f"字幕命中 {_format_cue_mmss(chunk_info[1]['start_seconds'])}"
+                    if cue_reason not in reasons:
+                        reasons = [*reasons[:4], cue_reason]
+                scored_items.append((final_score, mid, mdata, reasons[:5]))
+            scored_items.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            total = len(scored_items)
+            all_matches = []
+            for score, _mid, data, reasons in scored_items:
+                data["semantic_score"] = round(score, 6)
+                data["match_reasons"] = reasons
+                all_matches.append(data)
+            rows_out = all_matches[safe_offset : safe_offset + limit]
+    if total == 0 and must_tags and _relax_must_on_empty:
         relaxed_intent = dict(intent or {})
         relaxed_intent["must"] = []
         relaxed = semantic_media_search(
@@ -1462,7 +1552,7 @@ def semantic_media_search(
         )
         relaxed["relaxed_must"] = must_tags
         return relaxed
-    if not all_matches:
+    if total == 0:
         raw_fallback = (fallback_q if fallback_q is not None else query).strip()
         fallback = media_query(
             q=raw_fallback,

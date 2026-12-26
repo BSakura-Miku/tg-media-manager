@@ -109,7 +109,7 @@ def _keyframes(copy, end):
             "-select_streams",
             "v:0",
             "-show_entries",
-            "packet=pos,size,flags,pts_time",
+            "packet=pos,size,flags,pts_time,dts_time",
             "-of",
             "compact=p=0:nk=0",
             str(copy),
@@ -135,8 +135,19 @@ def _keyframes(copy, end):
                 # Never mix earlier, possibly unrelated, bytes with the valid suffix.
                 clean.clear()
             elif key:
-                timestamp = float(fields[b"pts_time"])
-                if math.isfinite(timestamp) and timestamp >= 0:
+                timestamp: float | None = None
+                for field_name in (b"pts_time", b"dts_time"):
+                    raw_time = fields.get(field_name)
+                    if not raw_time:
+                        continue
+                    try:
+                        parsed_time = float(raw_time)
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(parsed_time) and parsed_time >= 0:
+                        timestamp = parsed_time
+                        break
+                if timestamp is not None:
                     clean.append((timestamp, offset, size))
     return sorted(clean)
 

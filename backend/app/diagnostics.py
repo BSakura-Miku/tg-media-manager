@@ -11,7 +11,7 @@ from .sources import output_root, read_csv
 from .speech import timed_transcript_segments
 
 
-DIAGNOSTICS_TTL_SECONDS = 15.0
+DIAGNOSTICS_TTL_SECONDS = 45.0
 _DIAGNOSTICS_CACHE: dict[str, tuple[float, dict]] = {}
 _DIAGNOSTICS_LOCK = threading.Lock()
 
@@ -93,6 +93,7 @@ def media_index_diagnostics(root: Path | None = None, *, bypass_cache: bool = Fa
             FROM media_transcripts tr
             JOIN media_items m ON m.id=tr.media_id
             WHERE m.root=? AND m.missing_since IS NULL AND m.risk_state='normal'
+              AND tr.segments_json NOT IN ('', '[]')
             """,
             (str(root),),
         ):
@@ -117,7 +118,7 @@ def media_index_diagnostics(root: Path | None = None, *, bypass_cache: bool = Fa
             FROM media_tags t
             JOIN media_items m ON m.id=t.media_id
             WHERE m.root=? AND m.missing_since IS NULL AND m.risk_state='normal' AND (
-                t.source IN ('vision', 'openclip', 'vision-calibrated', 'calibrated-vision')
+                t.source IN ('vision', 'openclip', 'openclip-multi', 'vision-calibrated', 'calibrated-vision')
                 OR t.category IN ('scene_environment', 'clothing_style', 'shooting_method', 'content_type', 'vision')
             )
             """,

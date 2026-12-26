@@ -866,6 +866,50 @@ class TestAiTaggingAndSearch(unittest.TestCase):
             ).fetchall()
         self.assertTrue(any(float(r["confidence"]) >= 0.9 for r in rows))
 
+    def test_semantic_search_two_pass_pagination_and_diagnostics_openclip_multi(self) -> None:
+        from backend.app.diagnostics import media_index_diagnostics
+
+        ids = [self._insert_media(f"Actors/S/Photos/m{i}.jpg") for i in range(4)]
+        with connect() as conn:
+            for idx, mid in enumerate(ids):
+                vec = [1.0 - idx * 0.05, idx * 0.05, 0.0, 0.0]
+                conn.execute(
+                    "INSERT INTO media_embeddings(media_id, kind, model, dim, vector, text) VALUES (?, 'text', 'local-hash-128', 4, ?, ?)",
+                    (mid, pack_vector(vec), f"sample item {idx}"),
+                )
+            conn.execute(
+                "INSERT INTO media_tags(media_id, tag, category, confidence, source, state) VALUES (?, 'JK学生', 'clothing_style', 0.9, 'openclip-multi', 'confirmed')",
+                (ids[2],),
+            )
+            conn.execute(
+                "INSERT INTO media_tags(media_id, tag, category, confidence, source, state) VALUES (?, 'JK学生', 'clothing_style', 0.9, 'openclip-multi', 'confirmed')",
+                (ids[3],),
+            )
+
+        with mock.patch("backend.app.search.hashed_text_vector", return_value=[1.0, 0.0, 0.0, 0.0]):
+            with mock.patch("backend.app.search.bge_text_vector", return_value=[]):
+                # Fast path (no intent): exact total + paginated slice + match_reasons.
+                page1 = semantic_media_search("sample", limit=2, offset=0)
+                page2 = semantic_media_search("sample", limit=2, offset=2)
+                self.assertEqual(page1["total"], 4)
+                self.assertEqual([item["id"] for item in page1["items"]], [ids[0], ids[1]])
+                self.assertEqual([item["id"] for item in page2["items"]], [ids[2], ids[3]])
+                self.assertTrue(page1["items"][0]["match_reasons"])
+
+                # Intent path (must/prefer): filters strictly via hydrated tags.
+                filtered = semantic_media_search(
+                    "sample",
+                    limit=10,
+                    offset=0,
+                    intent={"must": ["JK学生"], "prefer": []},
+                )
+                self.assertEqual(filtered["total"], 2)
+                self.assertEqual([item["id"] for item in filtered["items"]], [ids[2], ids[3]])
+
+        diag = media_index_diagnostics(self.root, bypass_cache=True)
+        cov = {item["id"]: item for item in diag["coverage"]}
+        self.assertEqual(cov["vision_labels"]["ready"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

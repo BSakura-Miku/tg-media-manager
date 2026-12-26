@@ -275,7 +275,7 @@ export function SimilarityPanel({ groups, start, refresh, onDeleted, t }) {
   }
   return (
     <section className="panel">
-      <div className="panelHead"><h2>{t.similarityGroups}</h2><div className="panelActions"><button className="panelButton" onClick={() => start('index-similarity')}><Archive size={16} />{t.rebuildSimilarity}</button><button className="panelButton" onClick={refresh}><RefreshCw size={16} />{t.refreshState || t.ready}</button></div><span>{groups.length}</span></div>
+      <div className="panelHead"><h2>{t.similarityGroups}</h2><div className="panelActions"><button className="panelButton" onClick={() => start('index-similarity')}><Archive size={16} />{t.rebuildSimilarity}</button><button className="panelButton" onClick={refresh}><RefreshCw size={16} />{t.refreshNow || 'Refresh'}</button></div><span>{groups.length}</span></div>
       {deleteError && <p role="alert">{deleteError}</p>}
       {!groups.length ? <Empty label={t.noRows} /> : <div className="similarityGrid">{groups.map(group => <SimilarityCard group={group} key={group.id} onInspect={openMember} onDeleteCandidate={deleting ? null : deleteCandidate} onDeleteGroupCandidates={deleting ? null : deleteGroupCandidates} t={t} />)}</div>}
       {viewerItem && (

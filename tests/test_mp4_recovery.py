@@ -125,3 +125,17 @@ class TestRecovery(unittest.TestCase):
         self.assertEqual(
             list(library.dict_rows_from_csv(self.cfg.manifests / "frame_index.csv"))[1]["recovery"], "mp4_avc"
         )
+
+    def test_keyframes_falls_back_to_dts_and_skips_na_timestamps(self):
+        copy = self.root / "probe.mp4"
+        valid_idr = b"\0\0\0\5\x65abcd"
+        copy.write_bytes(valid_idr)
+        stdout = (
+            b"pos=0|size=9|flags=K__|pts_time=N/A|dts_time=N/A\n"
+            b"pos=0|size=9|flags=K__|pts_time=N/A|dts_time=2.5\n"
+            b"pos=0|size=9|flags=K__|pts_time=5.0|dts_time=4.5\n"
+        )
+        fake_proc = subprocess.CompletedProcess(args=["ffprobe"], returncode=0, stdout=stdout)
+        with mock.patch.object(recovery.subprocess, "run", return_value=fake_proc):
+            keys = recovery._keyframes(copy, len(valid_idr))
+        self.assertEqual(keys, [(2.5, 0, 9), (5.0, 0, 9)])

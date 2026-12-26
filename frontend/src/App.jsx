@@ -37,6 +37,7 @@ export function App() {
   const [similarityResults, setSimilarityResults] = useState({ groups: [] });
   const [tagGraph, setTagGraph] = useState({ nodes: [], edges: [] });
   const [diagnostics, setDiagnostics] = useState(null);
+  const [diagnosticsLoading, setDiagnosticsLoading] = useState(false);
   const [authors, setAuthors] = useState([]);
   const [faces, setFaces] = useState([]);
   const [faceSuggestions, setFaceSuggestions] = useState([]);
@@ -58,6 +59,7 @@ export function App() {
   const savedSettingsRef = useRef(null);
   const requestControllersRef = useRef(new Map());
   const requestSequenceRef = useRef(new Map());
+  const diagnosticsInFlightRef = useRef(false);
   const [auth, setAuth] = useState({ enabled: false, authenticated: false, local_only: true, checking: true });
   const [version, setVersion] = useState(null);
   const [theme, setTheme] = useState(() => localStorage.getItem('theme') || 'dark');
@@ -137,8 +139,16 @@ export function App() {
   }
 
   function loadDiagnostics(forceRefresh = false) {
+    if (!forceRefresh && diagnosticsInFlightRef.current) return Promise.resolve(null);
     const url = forceRefresh ? '/api/diagnostics?refresh=true' : '/api/diagnostics';
-    return runLatestRequest('diagnostics', signal => api(url, { signal }), setDiagnostics);
+    diagnosticsInFlightRef.current = true;
+    setDiagnosticsLoading(true);
+    return runLatestRequest('diagnostics', signal => api(url, { signal }), setDiagnostics).finally(() => {
+      if (!requestControllersRef.current.has('diagnostics')) {
+        diagnosticsInFlightRef.current = false;
+        setDiagnosticsLoading(false);
+      }
+    });
   }
 
   function loadMonitor() {
@@ -829,7 +839,7 @@ export function App() {
         {active === 'tagGraph' && <TagGraphPanel graph={tagGraph} loadTagGraph={loadTagGraph} openFilteredMedia={openFilteredMedia} t={t} />}
         {active === 'randomFlow' && <RandomFlowPanel mediaResults={randomResults} loadRandomMedia={loadRandomMedia} onDeleted={removeMediaFromLists} onPatched={patchMediaInLists} mediaZoom={mediaZoom} setMediaZoom={setMediaZoom} t={t} />}
         {active === 'models' && <ModelsPanel catalog={models} drafts={modelDrafts} setDrafts={setModelDrafts} manifestDraft={manifestDraft} setManifestDraft={setManifestDraft} modelDraftDirtyRef={modelDraftDirtyRef} manifestDraftDirtyRef={manifestDraftDirtyRef} saveModelSource={saveModelSource} saveManifestSource={saveManifestSource} pullModel={pullModel} deleteModel={deleteModel} start={start} busy={busy || hasRunning} t={t} />}
-        {active === 'diagnostics' && <DiagnosticsPanel diagnostics={diagnostics} refresh={loadDiagnostics} start={start} busy={busy || hasRunning} t={t} />}
+        {active === 'diagnostics' && <DiagnosticsPanel diagnostics={diagnostics} loading={diagnosticsLoading} refresh={loadDiagnostics} start={start} busy={busy || hasRunning} t={t} />}
         {active === 'authors' && <AuthorsPanel authors={authors} renameAuthor={renameAuthor} excludeAuthor={excludeAuthor} syncAuthors={syncAuthors} onDeleted={removeMediaFromLists} onPatched={patchMediaInLists} mediaZoom={mediaZoom} t={t} />}
         {active === 'faces' && <FaceGroupsPanel faces={faces} suggestions={faceSuggestions} authorSuggestions={faceAuthorSuggestions} start={start} busy={busy || hasRunning} nameFace={nameFace} mergeFace={mergeFace} mergeNamedFaces={mergeNamedFaces} onDeleted={removeMediaFromLists} onPatched={patchMediaInLists} mediaZoom={mediaZoom} t={t} />}
         {active === 'logs' && <LogsPanel jobs={jobs} applied={applied} openJob={openJob} setActive={setActive} t={t} />}

@@ -6,7 +6,7 @@ import { MediaGrid } from './MediaGrid.jsx';
 import { ModalPortal } from './MediaViewer.jsx';
 import React, { useState } from 'react';
 
-export function DiagnosticsPanel({ diagnostics, refresh, start, busy, t }) {
+export function DiagnosticsPanel({ diagnostics, loading = false, refresh, start, busy, t }) {
   const coverage = diagnostics?.coverage || [];
   const recommendations = diagnostics?.recommendations || [];
   const thumb = diagnostics?.thumbnail_health || {};
@@ -41,10 +41,10 @@ export function DiagnosticsPanel({ diagnostics, refresh, start, busy, t }) {
           <h2>{t.diagnosticsTitle}</h2>
           <p>{t.diagnosticsHint}</p>
         </div>
-        <button className="panelButton" onClick={() => refresh(true)}><RefreshCw size={16} />{t.refreshState || t.ready}</button>
+        <button className="panelButton" disabled={loading} onClick={() => refresh(true)}><RefreshCw size={16} />{loading ? t.loadingMore : (t.refreshNow || 'Refresh')}</button>
       </section>
       <section className="panel">
-        <div className="panelHead"><h2>{t.localRuntimeStatus}</h2><span>{privacy.local_only ? t.localOnly : 'remote'}</span></div>
+        <div className="panelHead"><h2>{t.localRuntimeStatus}</h2><span>{diagnostics ? (privacy.local_only ? t.localOnly : 'remote') : (loading ? t.loadingMore : '-')}</span></div>
         <div className="diagnosticsGrid">
           <article className="diagnosticCard"><div className="diagnosticTop"><strong>{t.mediaRoot}</strong><span>{privacy.media_root || diagnostics?.root || '-'}</span></div><p>{t.localOnly}</p></article>
           <article className="diagnosticCard"><div className="diagnosticTop"><strong>{t.databasePath}</strong><span>{privacy.database_path || '-'}</span></div><p>SQLite / WAL</p></article>
@@ -54,7 +54,7 @@ export function DiagnosticsPanel({ diagnostics, refresh, start, busy, t }) {
       </section>
       <section className="panel">
         <div className="panelHead"><h2>{t.coverage}</h2><span>{diagnostics?.generated_at || '-'}</span></div>
-        {!coverage.length ? <Empty label={t.noRows} /> : <div className="diagnosticsGrid">
+        {!coverage.length ? (loading ? <div className="hintBox compact"><span>{t.loadingMore}</span></div> : <Empty label={t.noRows} />) : <div className="diagnosticsGrid">
           {coverage.map(item => {
             const bucketMeta = diagnosticsBucketMeta(item.id);
             const missingCount = Math.max(0, Number(item.total || 0) - Number(item.ready || 0));
