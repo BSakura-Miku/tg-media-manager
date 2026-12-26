@@ -105,7 +105,7 @@ export function Empty({ label }) {
 }
 
 export function displayVersion(version) {
-  return version?.version || 'v2.2.1';
+  return version?.version || 'v2.2.2';
 }
 
 export function buildLabel(version, t) {

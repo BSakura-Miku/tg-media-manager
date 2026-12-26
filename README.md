@@ -1,10 +1,12 @@
 # TG Media Manager
 
-**v2.2.1** · [升级、运维与回滚说明](docs/v2-upgrade.md)
+**v2.2.2** · [升级、运维与回滚说明](docs/v2-upgrade.md)
 
 Local Dockerized manager for a Telegram-downloaded media library.
 
-## v2.2.1 使用提示
+## v2.2.2 使用提示
+
+- 宽度不超过 480px 时，图片和视频预览的文件名与操作按钮分行显示，长文件名在行尾省略。
 
 - 常规抽帧完全失败时，尝试从损坏的 MP4/M4V 读取后段关键帧。支持不超过 256 MiB、尾部索引完整且有可解码 H.264 关键帧的部分文件。临时校正仅作用于副本。原视频仍可能无法播放。
 - 抽帧成功后，`frame_index.csv` 中 `recovery=mp4_avc` 表示恢复帧。运行视觉索引后可通过“视频损坏”标签查找。替换为完整文件后重新抽帧并运行视觉索引，正常抽帧会清除自动标记。手动标记不会被清除。
@@ -106,10 +108,10 @@ The NAS image can also be transferred without Docker Hub:
 
 ```bash
 docker buildx build --platform linux/amd64 \
-  --build-arg APP_SEMVER=2.2.1 \
-  -t tg-media-manager:2.2.1-amd64 \
+  --build-arg APP_SEMVER=2.2.2 \
+  -t tg-media-manager:2.2.2-amd64 \
   -f docker/Dockerfile.clip --load .
-docker save tg-media-manager:2.2.1-amd64 -o /tmp/tg-media-manager-2.2.1.tar
+docker save tg-media-manager:2.2.2-amd64 -o /tmp/tg-media-manager-2.2.2.tar
 ```
 
 Back up the database before changing the image. Because SQLite runs in WAL

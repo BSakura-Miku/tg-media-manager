@@ -287,7 +287,7 @@ def health() -> dict:
 
 @app.get("/api/version")
 def api_version() -> dict:
-    app_version = os.environ.get("APP_SEMVER", "2.2.1").lstrip("v") or "2.2.1"
+    app_version = os.environ.get("APP_SEMVER", "2.2.2").lstrip("v") or "2.2.2"
     build_commit = os.environ.get("APP_VERSION", "dev")
     build_time = os.environ.get("APP_BUILT_AT", "")
     return {

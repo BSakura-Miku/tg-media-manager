@@ -710,7 +710,7 @@ def _dispatch_rpc(msg: Any) -> dict[str, Any] | None:
             "result": {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "tg-media-manager-mcp", "version": os.environ.get("APP_SEMVER", "2.2.1")},
+                "serverInfo": {"name": "tg-media-manager-mcp", "version": os.environ.get("APP_SEMVER", "2.2.2")},
             },
         }
     if method == "tools/list":
